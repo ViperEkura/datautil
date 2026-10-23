@@ -21,6 +21,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from datautil.common.minhash import MinHashEncoder
 from datautil.pretrain.manifest_index import (
     CTRL,
     FALLBACK_FIELDS,
@@ -65,10 +66,13 @@ def plan_at(output):
 
 
 def code_identity():
+    from datautil.common import minhash
     from datautil.pretrain import manifest_index
 
     return hashlib.sha256(
-        Path(__file__).read_bytes() + Path(manifest_index.__file__).read_bytes()
+        Path(__file__).read_bytes()
+        + Path(manifest_index.__file__).read_bytes()
+        + Path(minhash.__file__).read_bytes()
     ).hexdigest()
 
 
@@ -99,7 +103,7 @@ def finish_job(output, stage, job, temporary, stats):
     outputs = {}
     for path in temporary.rglob("*"):
         if path.is_file():
-            with path.open("rb") as stream:
+            with path.open("r+b") as stream:
                 os.fsync(stream.fileno())
             outputs[str(path.relative_to(temporary))] = path.stat().st_size
     atomic_json(temporary / "complete.json", {"outputs": outputs, "stats": stats})
@@ -252,16 +256,10 @@ def gather_exact_keep(task):
 
 
 def signature_for(features, sketch):
-    sketch.clear()
-    values = list(features)
-    for start in range(0, len(values), 1024):
-        sketch.update_batch(value.encode() for value in values[start : start + 1024])
-    return sketch.hashvalues.astype("<u4")
+    return sketch.compute(features).hashvalues.astype("<u4")
 
 
 def signature_file(task):
-    from datasketch import MinHash
-
     output, file_id = task
     plan = plan_at(output)
     item = plan["files"][file_id]
@@ -271,7 +269,7 @@ def signature_file(task):
         return finish_job(output, "signatures", file_id, temporary, dict(stats))
     accepted = read_array(job_path(output, "exact_keep", file_id) / "rows.u64", U64)
     parquet = pq.ParquetFile(validate_source(plan, file_id))
-    sketch = MinHash(num_perm=128, seed=42, hashfunc=zlib.crc32, scheme="legacy")
+    sketch = MinHashEncoder(num_perm=128, seed=42, hashfunc=zlib.crc32, scheme="legacy")
     offset = 0
     with (temporary / "signatures.bin").open("wb") as stream:
         for group in range(parquet.num_row_groups):
@@ -707,7 +705,7 @@ def export_final(output):
         },
     )
     for name in outputs:
-        with (Path(output) / name).open("rb") as stream:
+        with (Path(output) / name).open("r+b") as stream:
             os.fsync(stream.fileno())
     atomic_json(marker, {"outputs": outputs})
 

@@ -239,6 +239,55 @@ Preserve embedded newlines in `text`; a physical JSONL line is one document, not
 
 The implementation round-trips document text and metadata through the shared JSON, JSONL, and Parquet backends, derives IDs when absent, streams input batches, and stores corpus state in temporary SQLite files. Tests cover mixed JSONL/Parquet sources, metadata mapping, duplicate removal, and deterministic output. Remaining acceptance work includes broader malformed-row coverage, explicit cross-kind conversion diagnostics, and large-corpus disk and memory benchmarks.
 
+## Shared MinHash computation
+
+Conversation scans, recipe document/paragraph indexes, and staged Parquet
+signatures compose `common.minhash.MinHashEncoder`. Each scan, index, or worker
+owns one encoder. It clears the sketch between records, reuses permutation
+parameters, and feeds UTF-8 features to `update_batch` in batches of at most
+1024. Feature iterators are consumed once; the encoder does not collect all
+features into a second list.
+
+Conversation and recipe indexes retain 128 permutations, seed 1, SHA1 input
+hashing, and the `affine32` scheme used by datasketch 2.0. Staged signatures
+retain 128 permutations, seed 42, CRC32 input hashing, `legacy`, and the
+existing little-endian uint32 file representation. Normalization, feature
+selection, LSH layout, exact Jaccard verification, and representative policies
+are unchanged. Exact-only paths do not construct a sketch.
+
+`compute` returns borrowed mutable state until its next call. Index insertion
+consumes it immediately; retained signatures must use `digest`, `copy`, or an
+owned array. Encoders must not be shared concurrently between threads. The
+staged code identity includes the shared encoder module so resume cannot mix
+different implementations; runs created before this refactor require a fresh
+output directory under the existing code-identity rule.
+
+`tests/test_minhash.py` compares signatures with the previous scalar loops,
+conversation groups and counts, SQLite candidate buckets and document matches,
+and staged signature/keep/audit bytes with the previous batch loop. Run the
+bounded synthetic CPU benchmark with
+`OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python tests/benchmark_minhash.py --rounds 4`.
+It alternates previous/current order within one process, checks output equality,
+and reports median times for conversation scanning, document indexing, and
+staged signature generation. Scanning inputs are already parsed; the staged
+measurement excludes file I/O, bucket reduction, and verification. The staged
+path already used batching and object reuse before this refactor, so sharing
+the implementation does not imply a new speedup for that path.
+
+Measured on 5090x8 with Python 3.12.13, NumPy 2.5.3, and datasketch 2.0.0,
+using six alternating A/B rounds in one CPU process:
+
+| Synthetic workload | Previous median | Shared encoder median | Ratio |
+|---|---:|---:|---:|
+| Conversation scan, 192 records | 1.3768 s | 0.2456 s | 5.60x faster |
+| SQLite document index, 192 records | 1.3595 s | 0.2463 s | 5.52x faster |
+| Staged signatures, 32 documents x 2048 features | 0.04668 s | 0.04728 s | 1.3% slower |
+
+The index benchmark uses in-memory SQLite and includes matching, counters,
+and exported database contents; it excludes recipe ingestion, quality checks,
+mixing, and output writing. These synthetic results do not establish production
+corpus throughput. The staged path is effectively unchanged in this workload.
+
 ## Pretraining quality and deduplication (P0)
 
 The first `gopher` and `c4` presets in `pretrain/quality.py` are explicitly opt-in English subsets, not exact reproductions of the original pipelines. They report rejection checks with measured values and thresholds; `quality.language: en` is required. Generic character limits work without a language preset. Full rule coverage, per-threshold overrides, versioned preset semantics, per-rule pass counts, and a labeled-sample benchmark remain planned. English-specific heuristics must not be silently applied to non-English or code corpora. See the [Gopher paper](https://arxiv.org/abs/2112.11446) and [T5/C4 paper](https://www.jmlr.org/papers/v21/20-074.html).

@@ -10,9 +10,10 @@ import unicodedata
 import zlib
 from dataclasses import dataclass
 
-from datasketch import MinHash, MinHashLSH
+from datasketch import MinHashLSH
 
 from datautil.common.errors import DataError
+from datautil.common.minhash import MinHashEncoder
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class DocumentDedupIndex:
                 raise DataError("invalid_dedup", str(exc)) from exc
         else:
             self.bands = self.rows = 0
+        self.encoder = MinHashEncoder(num_perm=128, seed=1) if threshold < 1 else None
         connection.execute(
             "CREATE TABLE dedup_entries (entry_id INTEGER PRIMARY KEY, scope TEXT NOT NULL, "
             "owner_id TEXT NOT NULL, digest BLOB NOT NULL, normalized_bytes INTEGER NOT NULL, "
@@ -116,9 +118,7 @@ class DocumentDedupIndex:
                 return Match(row[0], 1.0, "near")
             signature = None
         else:
-            signature = MinHash(num_perm=128, seed=1)
-            for token in sorted(tokens):
-                signature.update(token.encode("utf-8"))
+            signature = self.encoder.compute(sorted(tokens))
             candidates: set[int] = set()
             for band in range(self.bands):
                 segment = signature.hashvalues[
@@ -156,7 +156,8 @@ class DocumentDedupIndex:
                 len(normalized_bytes),
                 token_digest if self.threshold == 1 else None,
                 zlib.compress(serialized.encode("utf-8"), level=1)
-                if self.threshold < 1 else None,
+                if self.threshold < 1
+                else None,
             ),
         )
         if signature is not None:

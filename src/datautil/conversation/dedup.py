@@ -14,6 +14,7 @@ from typing import Any, Iterable
 from datautil.common.errors import DataError
 from datautil.common.index import DiskIndex
 from datautil.common.io import container_for, iter_raw, output_writer
+from datautil.common.minhash import MinHashEncoder
 from datautil.conversation.formats import ADAPTERS
 from datautil.conversation.model import DatasetRecord
 from datautil.conversation.reader import read_records, replayable_input, source_format
@@ -38,7 +39,7 @@ def dedup_scan(
     scope: str = "conversation",
     stats: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    from datasketch import MinHash, MinHashLSH
+    from datasketch import MinHashLSH
 
     if not 0 < threshold <= 1:
         raise DataError("invalid_argument", "threshold must be between 0 and 1")
@@ -53,6 +54,7 @@ def dedup_scan(
             if "bands are too small" not in str(exc):
                 raise DataError("invalid_argument", str(exc)) from exc
             lsh = MinHashLSH(threshold=threshold, num_perm=128, params=(2, 64))
+    encoder = MinHashEncoder(num_perm=128, seed=1) if lsh is not None else None
     record_ids: list[str] = []
     parent: list[int] = []
     matches: dict[tuple[int, int], tuple[float, str]] = {}
@@ -113,9 +115,7 @@ def dedup_scan(
                         parent[root(index)] = root(other)
                         matches[(other, index)] = (1.0, "near")
                 else:
-                    signature = MinHash(num_perm=128, seed=1)
-                    for token in sorted(tokens):
-                        signature.update(token.encode("utf-8"))
+                    signature = encoder.compute(sorted(tokens))
                     candidates = sorted(lsh.query(signature))
                     candidate_count += len(candidates)
                     for other in candidates:
