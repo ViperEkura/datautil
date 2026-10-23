@@ -288,6 +288,76 @@ and exported database contents; it excludes recipe ingestion, quality checks,
 mixing, and output writing. These synthetic results do not establish production
 corpus throughput. The staged path is effectively unchanged in this workload.
 
+## Row-group batching during staged verification
+
+`TextReader.signature` searches the uint64 document ID field with an explicit
+`np.uint64` key. A Python integer caused a full-column dtype conversion in the
+measured NumPy 2.5.3 environment; the typed lookup also preserves IDs above the
+exact integer range of float64.
+
+Verification handles 512 candidate pairs per batch. It first computes signature
+agreement and identifies documents needed for full-content verification or
+potential audit samples. Missing texts are grouped by source file and row group;
+each group is decoded once per batch, and selected rows are converted to Python
+in chunks of at most 64. The verification and audit decisions then run in the
+original pair order. Thresholds, code/math guards, edge ordering, and deterministic
+audit sampling remain unchanged.
+
+The reader caches normalized strings rather than retaining several Arrow tables.
+Its LRU holds at most 8192 strings and 64 MiB of string payload/object storage.
+Each batch has a separate 64 MiB string budget; excess strings spill to an
+automatically removed temporary file. Cached and batch strings may share objects.
+Dictionary/index overhead, one decoded row group, and active record conversion
+are additional memory; a single large source row group can still exceed those
+string budgets. Spill files require temporary disk space. Reader context exit
+closes Parquet handles, signature mmaps, and text caches, including on failure.
+
+Tests cover precise large uint64 IDs, one decode per row group, cache hits and
+eviction, oversized batches and spill cleanup, and identical decisions/counters/
+audit samples across batch boundaries. Existing staged tests still check parallel
+execution, resume, and final keep indices. The existing code-identity rule rejects
+old output directories after implementation changes; source data are read only.
+
+`tests/benchmark_verification.py` compares a saved previous implementation with
+the current verifier using a JSON sample of existing `(lose, keep)` IDs and the
+original plan, signature files, and Parquet sources. It writes trial artifacts
+only in temporary directories, alternates A/B order, and requires identical
+statistics and artifact bytes on every trial. Its timing includes signature
+lookup, Parquet decoding, content verification, and audit writing; loading the
+full candidate shards and committing stage directories are excluded.
+
+```bash
+git show 7281b8b:src/datautil/pretrain/manifest_pipeline.py > /tmp/previous-verifier.py
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python tests/benchmark_verification.py \
+  --reference /tmp/previous-verifier.py --sample /tmp/candidates.json \
+  --limit 14 --rounds 4
+```
+
+The sample JSON has `{"root": "/path/to/existing/staged-output", "pairs": [[LOSE_ID, KEEP_ID]]}`.
+Use `--balanced` to interleave categories before selecting the limited sample.
+
+On 5090x8 (Python 3.12.13, NumPy 2.5.3, PyArrow 26.0.0; CPU, single verifier), four
+alternating A/B rounds on 14 existing C++ candidates from the stopped full-corpus
+run produced the following medians. Every trial had identical match counters,
+edge bytes, and audit sample bytes.
+
+| Verification metric | Previous | Batched reader |
+|---|---:|---:|
+| Wall time | 22.52 s | 8.17 s (2.76x faster) |
+| Row-group decodes | 24 | 9 |
+| Decoded Arrow bytes | 7.74 GB | 2.87 GB |
+
+This is a small real-candidate sample, not a full-corpus throughput claim. Inputs
+were not evicted from the OS page cache, so these are not cold-disk measurements.
+
+A second sample included 26 real candidates across 13 code, math, English web,
+and Chinese web categories. Two separate same-process A/B runs (two rounds each)
+both preserved statistics and all edge/audit bytes. Their medians were
+32.88 -> 25.42 s (1.29x) and 33.47 -> 15.16 s (2.21x). Row-group reads decreased
+from 37 to 35, and decoded bytes from 10.11 GB to 9.47 GB. The shared host's
+timings varied substantially; these runs establish sample-level equivalence and
+a performance direction, not a stable full-corpus speedup.
+
 ## Pretraining quality and deduplication (P0)
 
 The first `gopher` and `c4` presets in `pretrain/quality.py` are explicitly opt-in English subsets, not exact reproductions of the original pipelines. They report rejection checks with measured values and thresholds; `quality.language: en` is required. Generic character limits work without a language preset. Full rule coverage, per-threshold overrides, versioned preset semantics, per-rule pass counts, and a labeled-sample benchmark remain planned. English-specific heuristics must not be silently applied to non-English or code corpora. See the [Gopher paper](https://arxiv.org/abs/2112.11446) and [T5/C4 paper](https://www.jmlr.org/papers/v21/20-074.html).

@@ -6,6 +6,7 @@ import heapq
 import json
 import os
 import struct
+import sys
 import tempfile
 import time
 import zlib
@@ -407,14 +408,52 @@ def reduce_buckets(task):
     return finish_job(output, "candidates", shard, temporary, dict(stats))
 
 
+class _TextBatch:
+    """Keep a bounded text working set, spilling oversized batches to disk."""
+
+    def __init__(self, memory_bytes):
+        self.limit = memory_bytes
+        self.memory_bytes = 0
+        self.values = {}
+        self.spill = None
+
+    def add(self, doc, text):
+        size = sys.getsizeof(text)
+        if self.memory_bytes + size <= self.limit:
+            self.values[doc] = text
+            self.memory_bytes += size
+        else:
+            if self.spill is None:
+                self.spill = tempfile.TemporaryFile(mode="w+b")
+            encoded = text.encode("utf-8")
+            offset = self.spill.seek(0, os.SEEK_END)
+            self.spill.write(encoded)
+            self.values[doc] = (offset, len(encoded))
+
+    def text(self, doc):
+        value = self.values[int(doc)]
+        if isinstance(value, str):
+            return value
+        offset, length = value
+        self.spill.seek(offset)
+        return self.spill.read(length).decode("utf-8")
+
+    def close(self):
+        if self.spill is not None:
+            self.spill.close()
+        self.values.clear()
+
+
 class TextReader:
-    def __init__(self, plan):
+    def __init__(self, plan, cache_bytes=64 * 1024**2, batch_bytes=64 * 1024**2):
+        if cache_bytes < 0 or batch_bytes < 0:
+            raise ValueError("Text memory budgets must be nonnegative")
         self.plan = plan
         self.parquets = {}
-        self.tables = OrderedDict()
-        self.cached_bytes = 0
         self.documents = OrderedDict()
         self.document_bytes = 0
+        self.cache_bytes = cache_bytes
+        self.batch_bytes = batch_bytes
         self.signatures = {}
 
     def signature(self, doc):
@@ -426,18 +465,13 @@ class TextReader:
             )
             self.signatures[file_id] = np.memmap(path, dtype=SIGNATURE, mode="r")
         values = self.signatures[file_id]
-        position = int(np.searchsorted(values["doc"], doc))
+        position = int(np.searchsorted(values["doc"], np.uint64(doc)))
         if position >= len(values) or int(values[position]["doc"]) != doc:
             raise RuntimeError(f"Candidate has no committed signature: {doc}")
         return values[position]["signature"]
 
-    def text(self, doc):
-        doc = int(doc)
-        if doc in self.documents:
-            self.documents.move_to_end(doc)
-            return self.documents[doc]
+    def _location(self, doc):
         file_id, row = doc >> 32, doc & MASK32
-        item = self.plan["files"][file_id]
         if file_id not in self.parquets:
             parquet = pq.ParquetFile(validate_source(self.plan, file_id))
             offsets = np.r_[
@@ -454,29 +488,71 @@ class TextReader:
         if row >= offsets[-1]:
             raise RuntimeError(f"Candidate row outside input: {doc}")
         group = int(np.searchsorted(offsets, row, side="right") - 1)
-        key = file_id, group
-        if key not in self.tables:
-            table = parquet.read_row_group(
-                group, columns=columns_for(parquet), use_threads=False
-            )
-            self.tables[key] = table
-            self.cached_bytes += table.nbytes
-            while len(self.tables) > 1 and (
-                len(self.tables) > 3 or self.cached_bytes > 384 * 1024**2
-            ):
-                _, old = self.tables.popitem(last=False)
-                self.cached_bytes -= old.nbytes
-        self.tables.move_to_end(key)
-        raw = self.tables[key].slice(row - int(offsets[group]), 1).to_pylist()[0]
-        text = normalize(extract(raw), item["category"].startswith("code"))
+        return file_id, group, row - int(offsets[group])
+
+    def _remember(self, doc, text):
+        size = sys.getsizeof(text)
+        if size > self.cache_bytes:
+            return
         self.documents[doc] = text
-        self.document_bytes += len(text) * 4
-        while len(self.documents) > 1 and (
-            len(self.documents) > 8192 or self.document_bytes > 64 * 1024**2
+        self.document_bytes += size
+        while self.documents and (
+            len(self.documents) > 8192 or self.document_bytes > self.cache_bytes
         ):
             _, old_text = self.documents.popitem(last=False)
-            self.document_bytes -= len(old_text) * 4
-        return text
+            self.document_bytes -= sys.getsizeof(old_text)
+
+    @contextmanager
+    def text_batch(self, docs):
+        batch = _TextBatch(self.batch_bytes)
+        try:
+            groups = defaultdict(list)
+            for doc in sorted({int(value) for value in docs}):
+                if doc in self.documents:
+                    self.documents.move_to_end(doc)
+                    batch.add(doc, self.documents[doc])
+                else:
+                    file_id, group, row = self._location(doc)
+                    groups[file_id, group].append((doc, row))
+            for (file_id, group), entries in sorted(groups.items()):
+                parquet, _ = self.parquets[file_id]
+                table = parquet.read_row_group(
+                    group, columns=columns_for(parquet), use_threads=False
+                )
+                is_code = self.plan["files"][file_id]["category"].startswith("code")
+                for start in range(0, len(entries), 64):
+                    selected = entries[start : start + 64]
+                    raw = table.take(
+                        pa.array([row for _, row in selected], type=pa.int64())
+                    ).to_pylist()
+                    for (doc, _), record in zip(selected, raw):
+                        text = normalize(extract(record), is_code)
+                        batch.add(doc, text)
+                        self._remember(doc, text)
+                del table, raw, record, text
+            yield batch
+        finally:
+            batch.close()
+
+    def text(self, doc):
+        with self.text_batch([doc]) as batch:
+            return batch.text(doc)
+
+    def close(self):
+        for parquet, _ in self.parquets.values():
+            parquet.close()
+        for values in self.signatures.values():
+            values._mmap.close()
+        self.parquets.clear()
+        self.signatures.clear()
+        self.documents.clear()
+        self.document_bytes = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
 
 def sample_add(heaps, category, record):
@@ -497,6 +573,74 @@ def sample_add(heaps, category, record):
         heapq.heapreplace(heap, entry)
 
 
+def verify_candidates(plan, pairs, reader, stats, heaps, batch_size=512):
+    """Fetch each needed row group once per bounded batch; preserve pair order."""
+    if type(batch_size) is not int or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
+    for start in range(0, len(pairs), batch_size):
+        prepared, needed = [], set()
+        for pair in pairs[start : start + batch_size]:
+            lose, keep = int(pair["lose"]), int(pair["keep"])
+            file_id, kept_file = lose >> 32, keep >> 32
+            category = plan["files"][file_id]["category"]
+            if near_group(category) != near_group(plan["files"][kept_file]["category"]):
+                raise RuntimeError("Candidate crossed domain/language boundary")
+            if (plan["ranks"][kept_file], keep & MASK32) >= (
+                plan["ranks"][file_id],
+                lose & MASK32,
+            ):
+                raise RuntimeError("Candidate crossed representative priority order")
+            agreement = (
+                int(np.count_nonzero(reader.signature(lose) == reader.signature(keep)))
+                / 128
+            )
+            sample_key = int.from_bytes(
+                hashlib.blake2b(
+                    struct.pack("<QQ", lose, keep),
+                    digest_size=8,
+                    person=b"dedup-audit-v4",
+                ).digest(),
+                "little",
+            )
+            prepared.append((lose, keep, category, agreement, sample_key))
+            # The audit cutoff can only decrease. Include every pair that could
+            # still enter the sample, without changing online sample selection.
+            if (
+                agreement >= 0.5
+                or len(heaps[category]) < 100
+                or -sample_key > heaps[category][0][0]
+            ):
+                needed.update((lose, keep))
+        with reader.text_batch(needed) as texts:
+            for lose, keep, category, agreement, sample_key in prepared:
+                if agreement < 0.5:
+                    matched, score, reason = False, 0.0, "minhash_prefilter"
+                    left = right = ""
+                else:
+                    left, right = texts.text(lose), texts.text(keep)
+                    matched, score, reason = verify_pair(left, right, category)
+                stats[reason] += 1
+                if len(heaps[category]) < 100 or -sample_key > heaps[category][0][0]:
+                    if reason == "minhash_prefilter":
+                        left, right = texts.text(lose), texts.text(keep)
+                    sample_add(
+                        heaps,
+                        category,
+                        {
+                            "lose": lose,
+                            "keep": keep,
+                            "score": score,
+                            "estimated_jaccard": agreement,
+                            "reason": reason,
+                            "matched": matched,
+                            "source_excerpt": left[:400],
+                            "kept_excerpt": right[:400],
+                        },
+                    )
+                if matched:
+                    yield lose, keep, score
+
+
 def verify_shard(task):
     output, shard = task
     plan = plan_at(output)
@@ -510,7 +654,6 @@ def verify_shard(task):
     del arrays
     temporary = begin_job(output, "verify", shard)
     (temporary / "edges").mkdir()
-    reader = TextReader({**plan, "output": output})
     stats = Counter(candidates=len(pairs), verified=0)
     heaps = defaultdict(list)
     buffers = defaultdict(list)
@@ -521,55 +664,12 @@ def verify_shard(task):
             values.tofile(stream)
         buffers[file_id].clear()
 
-    for pair in pairs:
-        lose, keep = int(pair["lose"]), int(pair["keep"])
-        file_id, kept_file = lose >> 32, keep >> 32
-        category = plan["files"][file_id]["category"]
-        if near_group(category) != near_group(plan["files"][kept_file]["category"]):
-            raise RuntimeError("Candidate crossed domain/language boundary")
-        if (plan["ranks"][kept_file], keep & MASK32) >= (
-            plan["ranks"][file_id],
-            lose & MASK32,
-        ):
-            raise RuntimeError("Candidate crossed representative priority order")
-        agreement = (
-            int(np.count_nonzero(reader.signature(lose) == reader.signature(keep)))
-            / 128
-        )
-        if agreement < 0.5:
-            matched, score, reason = False, 0.0, "minhash_prefilter"
-            left = right = ""
-        else:
-            left, right = reader.text(lose), reader.text(keep)
-            matched, score, reason = verify_pair(left, right, category)
-        stats[reason] += 1
-        if matched:
+    with TextReader({**plan, "output": output}) as reader:
+        for lose, keep, score in verify_candidates(plan, pairs, reader, stats, heaps):
+            file_id = lose >> 32
             buffers[file_id].append((lose, keep, score))
             if len(buffers[file_id]) >= 8192:
                 flush(file_id)
-        sample_key = int.from_bytes(
-            hashlib.blake2b(
-                struct.pack("<QQ", lose, keep), digest_size=8, person=b"dedup-audit-v4"
-            ).digest(),
-            "little",
-        )
-        if len(heaps[category]) < 100 or -sample_key > heaps[category][0][0]:
-            if reason == "minhash_prefilter":
-                left, right = reader.text(lose), reader.text(keep)
-            sample_add(
-                heaps,
-                category,
-                {
-                    "lose": lose,
-                    "keep": keep,
-                    "score": score,
-                    "estimated_jaccard": agreement,
-                    "reason": reason,
-                    "matched": matched,
-                    "source_excerpt": left[:400],
-                    "kept_excerpt": right[:400],
-                },
-            )
     for file_id, buffer in buffers.items():
         if buffer:
             flush(file_id)
