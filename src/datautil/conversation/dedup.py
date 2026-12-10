@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import sqlite3
 import tempfile
 import unicodedata
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Iterable
@@ -20,9 +19,12 @@ from datautil.conversation.model import DatasetRecord
 from datautil.conversation.reader import read_records, replayable_input, source_format
 from datautil.conversation.text import _text
 
+_TOKEN_CACHE_MAX_ITEMS = 16384
+_TOKEN_CACHE_MAX_SHINGLES = 1_500_000
+
 
 def _normalize(value: str) -> str:
-    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", value).casefold()).strip()
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
 def _shingles(normalized: str, width: int = 5) -> set[str]:
@@ -71,9 +73,11 @@ def dedup_scan(
         try:
             connection.execute("PRAGMA journal_mode=OFF")
             connection.execute("PRAGMA synchronous=OFF")
-            connection.execute("PRAGMA cache_size=-2048")
+            connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA locking_mode=EXCLUSIVE")
+            connection.execute("PRAGMA cache_size=-32768")
             connection.execute(
-                "CREATE TABLE representatives (position INTEGER PRIMARY KEY, digest BLOB NOT NULL, normalized TEXT NOT NULL, tokens TEXT NOT NULL)"
+                "CREATE TABLE representatives (position INTEGER PRIMARY KEY, digest BLOB NOT NULL, normalized TEXT NOT NULL, tokens TEXT)"
             )
             connection.execute(
                 "CREATE INDEX representatives_digest ON representatives (digest)"
@@ -82,6 +86,49 @@ def dedup_scan(
                 connection.execute(
                     "CREATE INDEX representatives_tokens ON representatives (tokens)"
                 )
+
+            token_cache: OrderedDict[int, frozenset[str]] = OrderedDict()
+            cached_shingles = 0
+            spilled: set[int] = set()
+
+            def cache_put(position: int, token_set: frozenset[str], *, already_stored: bool = False) -> None:
+                nonlocal cached_shingles
+                token_cache[position] = token_set
+                token_cache.move_to_end(position)
+                cached_shingles += len(token_set)
+                while len(token_cache) > _TOKEN_CACHE_MAX_ITEMS or (
+                    cached_shingles > _TOKEN_CACHE_MAX_SHINGLES and len(token_cache) > 1
+                ):
+                    evicted_pos, evicted_tokens = token_cache.popitem(last=False)
+                    cached_shingles -= len(evicted_tokens)
+                    if evicted_pos not in spilled:
+                        connection.execute(
+                            "UPDATE representatives SET tokens=? WHERE position=?",
+                            (
+                                json.dumps(
+                                    sorted(evicted_tokens),
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                ),
+                                evicted_pos,
+                            ),
+                        )
+                        spilled.add(evicted_pos)
+                if already_stored:
+                    spilled.add(position)
+
+            def cache_get(position: int) -> frozenset[str]:
+                cached = token_cache.get(position)
+                if cached is not None:
+                    token_cache.move_to_end(position)
+                    return cached
+                raw_tokens = connection.execute(
+                    "SELECT tokens FROM representatives WHERE position=?",
+                    (position,),
+                ).fetchone()[0]
+                loaded = frozenset(json.loads(raw_tokens))
+                cache_put(position, loaded, already_stored=True)
+                return loaded
 
             for index, record in enumerate(records):
                 record_ids.append(record.record_id)
@@ -102,10 +149,10 @@ def dedup_scan(
                     matches[(representative, index)] = (1.0, "exact")
                     continue
                 tokens = _shingles(value)
-                token_key = json.dumps(
-                    sorted(tokens), ensure_ascii=False, separators=(",", ":")
-                )
                 if lsh is None:
+                    token_key = json.dumps(
+                        sorted(tokens), ensure_ascii=False, separators=(",", ":")
+                    )
                     found = connection.execute(
                         "SELECT position FROM representatives WHERE tokens=? LIMIT 1",
                         (token_key,),
@@ -114,33 +161,42 @@ def dedup_scan(
                         other = found[0]
                         parent[root(index)] = root(other)
                         matches[(other, index)] = (1.0, "near")
+                    connection.execute(
+                        "INSERT INTO representatives VALUES (?, ?, ?, ?)",
+                        (index, digest, value, token_key),
+                    )
                 else:
-                    signature = encoder.compute(sorted(tokens))
+                    token_frozen = frozenset(tokens)
+                    signature = encoder.compute(token_frozen)
                     candidates = sorted(lsh.query(signature))
                     candidate_count += len(candidates)
+                    n_tokens = len(token_frozen)
+                    has_spilled = bool(spilled)
                     for other in candidates:
-                        candidate_tokens = set(
-                            json.loads(
-                                connection.execute(
-                                    "SELECT tokens FROM representatives WHERE position=?",
-                                    (other,),
-                                ).fetchone()[0]
-                            )
+                        candidate_tokens = (
+                            cache_get(other) if has_spilled else token_cache[other]
                         )
-                        union = tokens | candidate_tokens
-                        score = (
-                            len(tokens & candidate_tokens) / len(union)
-                            if union
-                            else 1.0
-                        )
+                        n_other = len(candidate_tokens)
+                        if not n_tokens and not n_other:
+                            score = 1.0
+                        else:
+                            # Quick cardinality upper bound before computing intersection.
+                            lo = n_tokens if n_tokens < n_other else n_other
+                            hi = n_other if n_tokens < n_other else n_tokens
+                            if hi and (lo / hi) < threshold:
+                                continue
+                            inter = len(token_frozen & candidate_tokens)
+                            union = n_tokens + n_other - inter
+                            score = inter / union if union else 1.0
                         if score >= threshold:
                             parent[root(index)] = root(other)
                             matches[(other, index)] = (round(score, 4), "near")
                     lsh.insert(index, signature)
-                connection.execute(
-                    "INSERT INTO representatives VALUES (?, ?, ?, ?)",
-                    (index, digest, value, token_key),
-                )
+                    connection.execute(
+                        "INSERT INTO representatives VALUES (?, ?, ?, NULL)",
+                        (index, digest, value),
+                    )
+                    cache_put(index, token_frozen)
         finally:
             connection.close()
     groups: dict[int, list[int]] = defaultdict(list)
@@ -239,13 +295,23 @@ def dedup_apply_file(
                 "CREATE TABLE decisions (position INTEGER PRIMARY KEY, removed TEXT, kept TEXT)"
             )
             total = 0
+            pos_batch: list[tuple[int, str]] = []
             for total, record in enumerate(
                 read_records(replay, source, id_index=index, location_alias=path), 1
             ):
-                index.conn.execute(
-                    "INSERT INTO positions VALUES (?, ?)", (total, record.record_id)
-                )
+                pos_batch.append((total, record.record_id))
+                if len(pos_batch) >= 4096:
+                    index.conn.executemany(
+                        "INSERT INTO positions VALUES (?, ?)", pos_batch
+                    )
+                    pos_batch.clear()
+            if pos_batch:
+                index.conn.executemany("INSERT INTO positions VALUES (?, ?)", pos_batch)
+                pos_batch.clear()
+
             decision_count = 0
+            removed_batch: list[tuple[str]] = []
+            decision_batch: list[tuple[int, str, str]] = []
             for location, group in iter_raw(groups_path):
                 if not isinstance(group, dict) or not isinstance(
                     group.get("record_ids"), list
@@ -275,21 +341,34 @@ def dedup_apply_file(
                 kept = ids[min(range(len(ids)), key=lambda item: positions[item][0])]
                 for item in ids:
                     if item != kept:
-                        index.conn.execute(
-                            "INSERT OR IGNORE INTO removed VALUES (?)", (item,)
-                        )
+                        removed_batch.append((item,))
                         decision_count += 1
                         if decision_count <= 1000:
-                            index.conn.execute(
-                                "INSERT INTO decisions VALUES (?, ?, ?)",
-                                (decision_count, item, kept),
-                            )
+                            decision_batch.append((decision_count, item, kept))
+                if len(removed_batch) >= 4096:
+                    index.conn.executemany(
+                        "INSERT OR IGNORE INTO removed VALUES (?)", removed_batch
+                    )
+                    removed_batch.clear()
+            if removed_batch:
+                index.conn.executemany(
+                    "INSERT OR IGNORE INTO removed VALUES (?)", removed_batch
+                )
+            if decision_batch:
+                index.conn.executemany(
+                    "INSERT INTO decisions VALUES (?, ?, ?)", decision_batch
+                )
+
             written = 0
+            adapter = ADAPTERS[source]
+            cursor = index.conn.execute(
+                "SELECT p.position, p.id, (r.id IS NOT NULL) "
+                "FROM positions p LEFT JOIN removed r ON r.id = p.id "
+                "ORDER BY p.position"
+            )
             with output_writer(
                 output,
-                container_for(
-                    output, "auto", getattr(ADAPTERS[source], "storage_hint", None)
-                ),
+                container_for(output, "auto", getattr(adapter, "storage_hint", None)),
             ) as writer:
                 position = 0
                 for position, record in enumerate(
@@ -298,21 +377,14 @@ def dedup_apply_file(
                     ),
                     1,
                 ):
-                    row = index.conn.execute(
-                        "SELECT id FROM positions WHERE position=?", (position,)
-                    ).fetchone()
-                    if row is None or row[0] != record.record_id:
+                    row = cursor.fetchone()
+                    if row is None or row[0] != position or row[1] != record.record_id:
                         raise DataError(
                             "input_changed",
                             "Input changed between selection and output passes",
                         )
-                    if (
-                        index.conn.execute(
-                            "SELECT 1 FROM removed WHERE id=?", (record.record_id,)
-                        ).fetchone()
-                        is None
-                    ):
-                        writer.write(ADAPTERS[source].serialize(record))
+                    if not row[2]:
+                        writer.write(adapter.serialize(record))
                         written += 1
                 if position != total:
                     raise DataError(

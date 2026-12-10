@@ -73,6 +73,7 @@ def split_records(
 class GroupIndex(DiskIndex):
     def __init__(self, directory: str) -> None:
         super().__init__(directory)
+        self._parent: dict[str, str] = {}
         self.conn.execute(
             "CREATE TABLE parent (id TEXT PRIMARY KEY, parent TEXT NOT NULL)"
         )
@@ -81,25 +82,18 @@ class GroupIndex(DiskIndex):
         )
 
     def find(self, item: str) -> str:
-        visited = []
+        parent = self._parent
+        if item not in parent:
+            parent[item] = item
+            return item
+        root = item
+        while parent[root] != root:
+            root = parent[root]
         current = item
-        while True:
-            row = self.conn.execute(
-                "SELECT parent FROM parent WHERE id=?", (current,)
-            ).fetchone()
-            if row is None:
-                self.conn.execute(
-                    "INSERT INTO parent VALUES (?, ?)", (current, current)
-                )
-                root = current
-                break
-            if row[0] == current:
-                root = current
-                break
-            visited.append(current)
-            current = row[0]
-        for member in visited:
-            self.conn.execute("UPDATE parent SET parent=? WHERE id=?", (root, member))
+        while parent[current] != root:
+            nxt = parent[current]
+            parent[current] = root
+            current = nxt
         return root
 
     def load_groups(self, path: str) -> None:
@@ -121,17 +115,17 @@ class GroupIndex(DiskIndex):
             for item in ids[1:]:
                 other = self.find(item)
                 if other != first:
-                    self.conn.execute(
-                        "UPDATE parent SET parent=? WHERE id=?", (first, other)
-                    )
+                    self._parent[other] = first
 
     def component(self, record_id: str) -> str:
-        exists = self.conn.execute(
-            "SELECT 1 FROM parent WHERE id=?", (record_id,)
-        ).fetchone()
-        return self.find(record_id) if exists else record_id
+        return self.find(record_id) if record_id in self._parent else record_id
 
     def check_group_ids(self) -> None:
+        if not self._parent:
+            return
+        self.conn.executemany(
+            "INSERT INTO parent VALUES (?, ?)", self._parent.items()
+        )
         unknown = self.conn.execute(
             "SELECT parent.id FROM parent LEFT JOIN seen ON seen.id=parent.id WHERE seen.id IS NULL LIMIT 1"
         ).fetchone()
@@ -168,11 +162,10 @@ def sample_file(
             else None
         )
         seen = 0
+        adapter = ADAPTERS[source]
         with output_writer(
             output,
-            container_for(
-                output, "auto", getattr(ADAPTERS[source], "storage_hint", None)
-            ),
+            container_for(output, "auto", getattr(adapter, "storage_hint", None)),
         ) as writer:
             for seen, record in enumerate(
                 read_records(
@@ -181,7 +174,7 @@ def sample_file(
                 1,
             ):
                 if selected is None or seen - 1 in selected:
-                    writer.write(ADAPTERS[source].serialize(record))
+                    writer.write(adapter.serialize(record))
             if seen != total:
                 raise DataError(
                     "input_changed", "Input changed between selection and output passes"
@@ -212,13 +205,23 @@ def split_file(
             if groups_path:
                 index.load_groups(groups_path)
             total = 0
+            rec_batch: list[tuple[int, str, str]] = []
             for total, record in enumerate(
                 read_records(replay, source, id_index=index, location_alias=path), 1
             ):
-                index.conn.execute(
-                    "INSERT INTO records VALUES (?, ?, ?)",
-                    (total, record.record_id, index.component(record.record_id)),
+                rec_batch.append(
+                    (total, record.record_id, index.component(record.record_id))
                 )
+                if len(rec_batch) >= 4096:
+                    index.conn.executemany(
+                        "INSERT INTO records VALUES (?, ?, ?)", rec_batch
+                    )
+                    rec_batch.clear()
+            if rec_batch:
+                index.conn.executemany(
+                    "INSERT INTO records VALUES (?, ?, ?)", rec_batch
+                )
+                rec_batch.clear()
             index.check_group_ids()
             index.conn.execute(
                 "CREATE TABLE components (id TEXT PRIMARY KEY, first_position INTEGER, size INTEGER, score BLOB)"
@@ -236,17 +239,28 @@ def split_file(
             index.conn.execute("CREATE TABLE selected (id TEXT PRIMARY KEY)")
             target = max(1, min(total - 1, round(total * ratio))) if total >= 2 else 0
             selected_count = 0
+            selected_batch: list[tuple[str]] = []
             for component, size in index.conn.execute(
                 "SELECT id, size FROM components ORDER BY score, first_position"
             ):
                 if selected_count < target and abs(
                     selected_count + size - target
                 ) <= abs(selected_count - target):
-                    index.conn.execute("INSERT INTO selected VALUES (?)", (component,))
+                    selected_batch.append((component,))
                     selected_count += size
+            if selected_batch:
+                index.conn.executemany(
+                    "INSERT INTO selected VALUES (?)", selected_batch
+                )
             train_count = test_count = 0
+            adapter = ADAPTERS[source]
+            cursor = index.conn.execute(
+                "SELECT r.position, r.id, (s.id IS NOT NULL) "
+                "FROM records r LEFT JOIN selected s ON s.id = r.component "
+                "ORDER BY r.position"
+            )
             with ExitStack() as stack:
-                hint = getattr(ADAPTERS[source], "storage_hint", None)
+                hint = getattr(adapter, "storage_hint", None)
                 train = stack.enter_context(
                     output_writer(train_path, container_for(train_path, "auto", hint))
                 )
@@ -259,22 +273,17 @@ def split_file(
                     ),
                     1,
                 ):
-                    row = index.conn.execute(
-                        "SELECT id, component FROM records WHERE position=?",
-                        (position,),
-                    ).fetchone()
-                    if row is None or row[0] != record.record_id:
+                    row = cursor.fetchone()
+                    if row is None or row[0] != position or row[1] != record.record_id:
                         raise DataError(
                             "input_changed",
                             "Input changed between selection and output passes",
                         )
-                    if index.conn.execute(
-                        "SELECT 1 FROM selected WHERE id=?", (row[1],)
-                    ).fetchone():
-                        test.write(ADAPTERS[source].serialize(record))
+                    if row[2]:
+                        test.write(adapter.serialize(record))
                         test_count += 1
                     else:
-                        train.write(ADAPTERS[source].serialize(record))
+                        train.write(adapter.serialize(record))
                         train_count += 1
             if train_count + test_count != total:
                 raise DataError(

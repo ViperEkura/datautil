@@ -13,12 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from datautil.common.errors import DataError
+from datautil.common.hashing import file_sha256
 from datautil.common.io import output_writer
 from datautil.pretrain.dedup import DocumentDedupIndex
 from datautil.pretrain.model import DocumentRecord
 from datautil.pretrain.quality import document_quality_issues
 from datautil.pretrain.recipe import Source, load_recipe
 from datautil.pretrain.sources import document_writer, iter_documents
+
+_PARAGRAPH_SPLIT = re.compile(r"\n\s*\n")
 
 
 def _quotas(target: int, weights: list[float], capacity: list[int]) -> list[int]:
@@ -51,14 +54,6 @@ def _quotas(target: int, weights: list[float], capacity: list[int]) -> list[int]
     return result
 
 
-def _sha256(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def run_recipe(path: str) -> dict[str, Any]:
     recipe = load_recipe(path)
     sources: list[Source] = recipe["sources"]
@@ -71,7 +66,9 @@ def run_recipe(path: str) -> dict[str, Any]:
         stack.callback(connection.close)
         connection.execute("PRAGMA journal_mode=OFF")
         connection.execute("PRAGMA synchronous=OFF")
-        connection.execute("PRAGMA cache_size=-4096")
+        connection.execute("PRAGMA temp_store=MEMORY")
+        connection.execute("PRAGMA locking_mode=EXCLUSIVE")
+        connection.execute("PRAGMA cache_size=-65536")
         connection.execute("CREATE TABLE seen_ids (id TEXT PRIMARY KEY)")
         connection.execute(
             "CREATE TABLE records (seq INTEGER PRIMARY KEY, source_idx INTEGER NOT NULL, id TEXT UNIQUE NOT NULL, text TEXT NOT NULL, metadata TEXT NOT NULL, location TEXT NOT NULL, score BLOB NOT NULL)"
@@ -85,9 +82,11 @@ def run_recipe(path: str) -> dict[str, Any]:
                 return None
             index_connection = sqlite3.connect(str(Path(directory) / f"{name}.sqlite3"))
             stack.callback(index_connection.close)
-            index_connection.execute("PRAGMA journal_mode=MEMORY")
+            index_connection.execute("PRAGMA journal_mode=OFF")
             index_connection.execute("PRAGMA synchronous=OFF")
-            index_connection.execute("PRAGMA cache_size=-4096")
+            index_connection.execute("PRAGMA temp_store=MEMORY")
+            index_connection.execute("PRAGMA locking_mode=EXCLUSIVE")
+            index_connection.execute("PRAGMA cache_size=-65536")
             return DocumentDedupIndex(
                 index_connection,
                 settings["threshold"],
@@ -101,12 +100,18 @@ def run_recipe(path: str) -> dict[str, Any]:
         dedup_indexes = tuple(
             index for index in (document_index, paragraph_indexer) if index is not None
         )
+        # Savepoints are only needed when paragraph dedup can reject a doc after doc-index insert.
+        needs_savepoint = paragraph_indexer is not None and bool(dedup_indexes)
+
+        def begin_dedup_record() -> None:
+            if needs_savepoint:
+                for index in dedup_indexes:
+                    index.begin_record()
 
         def finish_dedup_record(keep: bool) -> None:
-            for index in dedup_indexes:
-                if not keep:
-                    index.connection.execute("ROLLBACK TO SAVEPOINT dedup_record")
-                index.connection.execute("RELEASE SAVEPOINT dedup_record")
+            if needs_savepoint:
+                for index in dedup_indexes:
+                    index.finish_record(keep)
 
         decision_writer = (
             stack.enter_context(output_writer(recipe["decisions"], "jsonl"))
@@ -118,10 +123,18 @@ def run_recipe(path: str) -> dict[str, Any]:
             if decision_writer is not None:
                 decision_writer.write(value)
 
+        seed = recipe["seed"]
+        quality_cfg = recipe["quality"]
+        has_presets = bool(quality_cfg.get("presets"))
+        doc_dedup_cfg = recipe["document_dedup"]
+        para_dedup_cfg = recipe["paragraph_dedup"]
+        para_min_chars = para_dedup_cfg["min_chars"] if para_dedup_cfg else 0
+
         for source_index, source in enumerate(sources):
             stats = source_stats[source_index]
+            source_name = source.name
             for record in iter_documents(
-                source.path, source.name, source.fields, source.storage
+                source.path, source_name, source.fields, source.storage
             ):
                 stats["read"] += 1
                 try:
@@ -134,30 +147,27 @@ def run_recipe(path: str) -> dict[str, Any]:
                         f"Duplicate document ID {record.record_id!r}",
                         record.source_location,
                     ) from exc
-                if recipe["quality"].get("presets") and record.metadata.get(
-                    "language"
-                ) not in (None, "en"):
+                if has_presets and record.metadata.get("language") not in (None, "en"):
                     raise DataError(
                         "quality_language_mismatch",
                         "English quality preset received a non-English document",
                         record.source_location,
                     )
-                issues = document_quality_issues(record, recipe["quality"])
+                issues = document_quality_issues(record, quality_cfg)
                 if issues:
                     stats["quality_rejected"] += 1
                     decide(
                         {
                             "record_id": record.record_id,
-                            "source": source.name,
+                            "source": source_name,
                             "action": "drop",
                             "reason": "quality",
                             "checks": issues,
                         }
                     )
                     continue
-                for index in dedup_indexes:
-                    index.connection.execute("SAVEPOINT dedup_record")
-                if recipe["document_dedup"]:
+                begin_dedup_record()
+                if doc_dedup_cfg:
                     match = document_index.check_or_add(
                         record.text, "document", record.record_id
                     )
@@ -167,7 +177,7 @@ def run_recipe(path: str) -> dict[str, Any]:
                         decide(
                             {
                                 "record_id": record.record_id,
-                                "source": source.name,
+                                "source": source_name,
                                 "action": "drop",
                                 "reason": "document_duplicate",
                                 "kept_id": match.kept_id,
@@ -177,14 +187,11 @@ def run_recipe(path: str) -> dict[str, Any]:
                         )
                         continue
                 text = record.text
-                if recipe["paragraph_dedup"]:
-                    parts = re.split(r"\n\s*\n", text)
+                if para_dedup_cfg:
+                    parts = _PARAGRAPH_SPLIT.split(text)
                     kept: list[str] = []
                     for paragraph_index, paragraph in enumerate(parts):
-                        if (
-                            len(paragraph.strip())
-                            < recipe["paragraph_dedup"]["min_chars"]
-                        ):
+                        if len(paragraph.strip()) < para_min_chars:
                             kept.append(paragraph)
                             continue
                         match = paragraph_indexer.check_or_add(
@@ -197,7 +204,7 @@ def run_recipe(path: str) -> dict[str, Any]:
                             decide(
                                 {
                                     "record_id": record.record_id,
-                                    "source": source.name,
+                                    "source": source_name,
                                     "action": "remove_paragraph",
                                     "paragraph_index": paragraph_index,
                                     "kept_id": match.kept_id,
@@ -215,7 +222,7 @@ def run_recipe(path: str) -> dict[str, Any]:
                         decide(
                             {
                                 "record_id": record.record_id,
-                                "source": source.name,
+                                "source": source_name,
                                 "action": "drop",
                                 "reason": "empty_after_dedup",
                             }
@@ -223,7 +230,7 @@ def run_recipe(path: str) -> dict[str, Any]:
                         continue
                     if text != record.text:
                         post_dedup_issues = document_quality_issues(
-                            replace(record, text=text), recipe["quality"]
+                            replace(record, text=text), quality_cfg
                         )
                         if post_dedup_issues:
                             finish_dedup_record(False)
@@ -231,7 +238,7 @@ def run_recipe(path: str) -> dict[str, Any]:
                             decide(
                                 {
                                     "record_id": record.record_id,
-                                    "source": source.name,
+                                    "source": source_name,
                                     "action": "drop",
                                     "reason": "quality_after_paragraph_dedup",
                                     "checks": post_dedup_issues,
@@ -239,7 +246,7 @@ def run_recipe(path: str) -> dict[str, Any]:
                             )
                             continue
                 metadata = dict(record.metadata)
-                metadata.setdefault("source", source.name)
+                metadata.setdefault("source", source_name)
                 try:
                     encoded = json.dumps(metadata, ensure_ascii=False, sort_keys=True)
                 except (TypeError, ValueError) as exc:
@@ -247,9 +254,7 @@ def run_recipe(path: str) -> dict[str, Any]:
                         "invalid_metadata", str(exc), record.source_location
                     ) from exc
                 score = hashlib.blake2b(
-                    f"{recipe['seed']}:{source.name}:{record.record_id}".encode(
-                        "utf-8"
-                    ),
+                    f"{seed}:{source_name}:{record.record_id}".encode("utf-8"),
                     digest_size=16,
                 ).digest()
                 connection.execute(
@@ -314,7 +319,7 @@ def run_recipe(path: str) -> dict[str, Any]:
                 {
                     "name": source.name,
                     "input": source.path,
-                    "input_sha256": _sha256(source.path),
+                    "input_sha256": file_sha256(source.path),
                     "weight": source.weight,
                     **source_stats[index],
                     "realized_share": quota[index] / count if count else 0.0,
