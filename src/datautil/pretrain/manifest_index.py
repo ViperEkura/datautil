@@ -146,9 +146,32 @@ def content_features(text, category):
     )
 
 
+def _verify_features(text, category):
+    """Exact lossless feature set for verification; avoids 5-word string joins."""
+    if category.startswith("web"):
+        text = text.casefold()
+    if category.endswith("_zh"):
+        chars = "".join(WORD.findall(text))
+        n = len(chars)
+        if n < 20:
+            return set()
+        return {chars[i : i + 20] for i in range(n - 19)}
+    words = WORD.findall(text)
+    if len(words) < 5:
+        return set()
+    # WORD matches \w+ (never contains whitespace), so 5-tuples are a strict bijection
+    # with space-joined 5-grams and yield identical cardinality and Jaccard scores.
+    return set(zip(words, words[1:], words[2:], words[3:], words[4:]))
+
+
 @lru_cache(maxsize=256)
 def cached_features(text, category):
     return content_features(text, category)
+
+
+@lru_cache(maxsize=256)
+def _cached_verify_features(text, category):
+    return _verify_features(text, category)
 
 
 @lru_cache(maxsize=16)
@@ -288,18 +311,30 @@ def verify_pair(
         / (len_right if len_left < len_right else len_left)
     ) < minimum_ratio:
         return False, 0.0, "length"
-    if left_features is None:
+    if left_features is None and right_features is None:
         left_features = (
-            cached_features(left, category)
+            _cached_verify_features(left, category)
             if len_left <= 100000
-            else content_features(left, category)
+            else _verify_features(left, category)
         )
-    if right_features is None:
         right_features = (
-            cached_features(right, category)
+            _cached_verify_features(right, category)
             if len_right <= 100000
-            else content_features(right, category)
+            else _verify_features(right, category)
         )
+    else:
+        if left_features is None:
+            left_features = (
+                cached_features(left, category)
+                if len_left <= 100000
+                else content_features(left, category)
+            )
+        if right_features is None:
+            right_features = (
+                cached_features(right, category)
+                if len_right <= 100000
+                else content_features(right, category)
+            )
     if min(len(left_features), len(right_features)) < 20:
         return False, 0.0, "short"
     intersection = len(left_features & right_features)
@@ -316,7 +351,11 @@ def verify_pair(
         if not code_equal(left, right, category, right_tokens=tokens_arg):
             return False, score, "code_changed"
     if category.startswith("math"):
-        lk = left_math_key if left_math_key is not None else math_key(left)
+        lk = (
+            left_math_key()
+            if callable(left_math_key)
+            else (left_math_key if left_math_key is not None else math_key(left))
+        )
         rk = (
             right_math_key()
             if callable(right_math_key)

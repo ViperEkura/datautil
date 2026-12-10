@@ -29,6 +29,7 @@ from datautil.pretrain.manifest_index import (
     FALLBACK_FIELDS,
     SCHEMA_VERSION,
     TEXT_FIELDS,
+    _verify_features,
     atomic_json,
     content_features,
     extract,
@@ -47,6 +48,16 @@ EXACT = np.dtype([("h0", "<u8"), ("h1", "<u8"), ("doc", "<u8")])
 SIGNATURE = np.dtype([("doc", "<u8"), ("signature", "<u4", (128,))])
 BUCKET = np.dtype([("domain", "<u2"), ("band", "<u2"), ("key", "<u8"), ("doc", "<u8")])
 PAIR = np.dtype([("lose", "<u8"), ("keep", "<u8")])
+PASSING = np.dtype([("lose", "<u8"), ("keep", "<u8"), ("agreement", "<f4")])
+EXTRACT_INDEX = np.dtype(
+    [
+        ("row", "<u4"),
+        ("offset", "<u8"),
+        ("comp_len", "<u4"),
+        ("raw_len", "<u4"),
+        ("char_len", "<u4"),
+    ]
+)
 EDGE = np.dtype([("lose", "<u8"), ("keep", "<u8"), ("score", "<f4")])
 U64 = np.dtype("<u8")
 MASK32 = (1 << 32) - 1
@@ -57,6 +68,8 @@ STAGES = (
     "signatures",
     "buckets",
     "candidates",
+    "verify_plan",
+    "verify_extract",
     "verify",
 )
 _TRIU_CACHE = {size: np.triu_indices(size, k=1) for size in range(2, 33)}
@@ -811,6 +824,177 @@ class TextReader:
 
 
 _ORIG_SIGNATURE = TextReader.signature
+_HAS_PREAD = hasattr(os, "pread")
+
+
+class ExtractedTextReader:
+    """Bounded random-access reader over single-pass zstd-compressed extracted texts."""
+
+    def __init__(
+        self,
+        plan,
+        cache_bytes=64 * 1024**2,
+        batch_bytes=64 * 1024**2,
+        max_items=65536,
+    ):
+        if cache_bytes < 0 or batch_bytes < 0:
+            raise ValueError("Text memory budgets must be nonnegative")
+        self.plan = plan
+        self.indices = {}
+        self.streams = {}
+        self.documents = OrderedDict()
+        self.document_bytes = 0
+        self.cache_bytes = cache_bytes
+        self.batch_bytes = batch_bytes
+        self.max_items = max_items
+
+    def _index_map(self, file_id):
+        values = self.indices.get(file_id)
+        if values is None:
+            path = (
+                job_path(self.plan["output"], "verify_extract", file_id) / "index.bin"
+            )
+            size = path.stat().st_size
+            if size == 0:
+                values = np.empty(0, dtype=EXTRACT_INDEX)
+            else:
+                if size % EXTRACT_INDEX.itemsize:
+                    raise RuntimeError(f"Truncated binary stage output: {path}")
+                values = np.memmap(path, dtype=EXTRACT_INDEX, mode="r")
+            self.indices[file_id] = values
+        return values
+
+    def _docs_stream(self, file_id):
+        entry = self.streams.get(file_id)
+        if entry is None:
+            path = (
+                job_path(self.plan["output"], "verify_extract", file_id) / "docs.bin"
+            )
+            stream = path.open("rb")
+            entry = (stream, stream.fileno())
+            self.streams[file_id] = entry
+        return entry
+
+    def _lookup_rows(self, file_id, rows_u32):
+        values = self._index_map(file_id)
+        positions = np.searchsorted(values["row"], rows_u32)
+        if np.any(positions >= len(values)) or np.any(
+            values["row"][positions] != rows_u32
+        ):
+            bad_pos = int(
+                np.flatnonzero(
+                    (positions >= len(values))
+                    | (
+                        values["row"][np.minimum(positions, max(0, len(values) - 1))]
+                        != rows_u32
+                    )
+                )[0]
+            )
+            bad_doc = (int(file_id) << 32) | int(rows_u32[bad_pos])
+            raise RuntimeError(f"Candidate has no extracted text: {bad_doc}")
+        return values, positions
+
+    def char_lengths_array(self, docs):
+        """Vectorized lookup of normalized character lengths for uint64 doc IDs."""
+        docs_u64 = np.asarray(docs, dtype=np.uint64)
+        out = np.empty(len(docs_u64), dtype=np.uint32)
+        if not len(docs_u64):
+            return out
+        file_ids = docs_u64 >> np.uint64(32)
+        order = np.argsort(file_ids, kind="stable")
+        sorted_fids = file_ids[order]
+        boundaries = np.r_[
+            0, np.flatnonzero(sorted_fids[1:] != sorted_fids[:-1]) + 1, len(docs_u64)
+        ]
+        for start, end in zip(boundaries[:-1].tolist(), boundaries[1:].tolist()):
+            file_id = int(sorted_fids[start])
+            idx = order[start:end]
+            rows = (docs_u64[idx] & np.uint64(MASK32)).astype(np.uint32)
+            values, positions = self._lookup_rows(file_id, rows)
+            out[idx] = values["char_len"][positions]
+        return out
+
+    def _remember(self, doc, text):
+        size = sys.getsizeof(text)
+        if size > self.cache_bytes:
+            return
+        self.documents[doc] = text
+        self.document_bytes += size
+        while self.documents and (
+            len(self.documents) > self.max_items
+            or self.document_bytes > self.cache_bytes
+        ):
+            _, old_text = self.documents.popitem(last=False)
+            self.document_bytes -= sys.getsizeof(old_text)
+
+    @contextmanager
+    def text_batch(self, docs):
+        batch = _TextBatch(self.batch_bytes)
+        try:
+            by_file = defaultdict(list)
+            for doc in sorted({int(value) for value in docs}):
+                if doc in self.documents:
+                    self.documents.move_to_end(doc)
+                    batch.add(doc, self.documents[doc])
+                else:
+                    by_file[doc >> 32].append((doc, doc & MASK32))
+            for file_id, entries in sorted(by_file.items()):
+                rows = np.fromiter(
+                    (row for _, row in entries), dtype=np.uint32, count=len(entries)
+                )
+                values, positions = self._lookup_rows(file_id, rows)
+                offsets = values["offset"][positions].tolist()
+                comp_lens = values["comp_len"][positions].tolist()
+                raw_lens = values["raw_len"][positions].tolist()
+                stream, fd = self._docs_stream(file_id)
+                for (doc, _), offset, comp_len, raw_len in zip(
+                    entries, offsets, comp_lens, raw_lens
+                ):
+                    if raw_len == 0:
+                        text = ""
+                    else:
+                        if _HAS_PREAD:
+                            blob = os.pread(fd, comp_len, offset)
+                        else:
+                            stream.seek(offset)
+                            blob = stream.read(comp_len)
+                        if len(blob) != comp_len:
+                            raise RuntimeError(
+                                f"Truncated extracted text payload for candidate: {doc}"
+                            )
+                        text = (
+                            pa.decompress(
+                                blob, decompressed_size=raw_len, codec="zstd"
+                            )
+                            .to_pybytes()
+                            .decode("utf-8")
+                        )
+                    batch.add(doc, text)
+                    self._remember(doc, text)
+            yield batch
+        finally:
+            batch.close()
+
+    def text(self, doc):
+        with self.text_batch([doc]) as batch:
+            return batch.text(doc)
+
+    def close(self):
+        for stream, _ in self.streams.values():
+            stream.close()
+        for values in self.indices.values():
+            if isinstance(values, np.memmap):
+                values._mmap.close()
+        self.streams.clear()
+        self.indices.clear()
+        self.documents.clear()
+        self.document_bytes = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
 
 def _sample_key(lose, keep):
@@ -873,7 +1057,7 @@ def verify_candidates(plan, pairs, reader, stats, heaps, batch_size=512):
         if cached is not None:
             feature_cache.move_to_end(key)
             return cached
-        feats = content_features(text, category)
+        feats = _verify_features(text, category)
         _lru_put(feature_cache, key, feats)
         return feats
 
@@ -952,7 +1136,7 @@ def verify_candidates(plan, pairs, reader, stats, heaps, batch_size=512):
                         )
                 stats[reason] += 1
                 heap = heaps[category]
-                if len(heap) < 100 or -skey > heap[0][0]:
+                if len(heap) < 100 or (-skey, lose, keep) > heap[0][:3]:
                     sample_add(
                         heaps,
                         category,
@@ -1070,7 +1254,8 @@ def verify_candidates(plan, pairs, reader, stats, heaps, batch_size=512):
         yield from process_passing(batch, piggyback)
 
 
-def verify_shard(task):
+def verify_plan_shard(task):
+    """Evaluate MinHash prefilter per shard and emit needed doc IDs for single-pass extraction."""
     output, shard = task
     plan = plan_at(output)
     arrays = [
@@ -1079,11 +1264,539 @@ def verify_shard(task):
         )
         for bucket in range(plan["shards"])
     ]
-    pairs = np.unique(np.concatenate(arrays))
+    pairs = np.unique(np.concatenate(arrays)) if arrays else np.empty(0, dtype=PAIR)
     del arrays
+    temporary = begin_job(output, "verify_plan", shard)
+    try:
+        files = plan["files"]
+        num_files = len(files)
+        ranks_u32 = np.array(plan["ranks"], dtype=np.uint32)
+        groups = {}
+        file_group = np.empty(num_files, dtype=np.int32)
+        for idx, item in enumerate(files):
+            grp = near_group(item["category"])
+            file_group[idx] = -1 if grp is None else groups.setdefault(grp, len(groups))
+        file_cats = [item["category"] for item in files]
+
+        stats = {
+            "candidates": len(pairs),
+            "prefilter": 0,
+            "passing": 0,
+            "needed_docs": 0,
+        }
+        if not len(pairs):
+            write_array(temporary / "passing.bin", np.empty(0, dtype=PASSING))
+            write_array(temporary / "needed_docs.bin", np.empty(0, dtype=U64))
+            write_array(
+                temporary / "needed_offsets.bin", np.zeros(num_files + 1, dtype=U64)
+            )
+            atomic_json(temporary / "prefilter_audit.json", [])
+            return finish_job(output, "verify_plan", shard, temporary, stats)
+
+        passing_chunks = []
+        prefilter_heaps = defaultdict(list)
+        prefilter_count = 0
+        scan_chunk = 200_000
+        with TextReader(
+            {**plan, "output": output},
+            cache_bytes=0,
+            batch_bytes=0,
+        ) as reader:
+            for start in range(0, len(pairs), scan_chunk):
+                chunk = pairs[start : start + scan_chunk]
+                lose_u64 = chunk["lose"]
+                keep_u64 = chunk["keep"]
+                lose_fids = (lose_u64 >> np.uint64(32)).astype(np.int64)
+                keep_fids = (keep_u64 >> np.uint64(32)).astype(np.int64)
+                lg = file_group[lose_fids]
+                kg = file_group[keep_fids]
+                if np.any((lg < 0) | (lg != kg)):
+                    raise RuntimeError("Candidate crossed domain/language boundary")
+                lr = ranks_u32[lose_fids]
+                kr = ranks_u32[keep_fids]
+                if np.any(
+                    (kr > lr)
+                    | (
+                        (kr == lr)
+                        & ((keep_u64 & np.uint64(MASK32)) >= (lose_u64 & np.uint64(MASK32)))
+                    )
+                ):
+                    raise RuntimeError("Candidate crossed representative priority order")
+
+                sig_lose = reader.signatures_array(lose_u64)
+                sig_keep = reader.signatures_array(keep_u64)
+                agreements = (
+                    np.count_nonzero(sig_lose == sig_keep, axis=1) / 128.0
+                ).astype(np.float32)
+                pass_mask = agreements >= 0.5
+                if np.any(pass_mask):
+                    part = np.empty(int(pass_mask.sum()), dtype=PASSING)
+                    part["lose"] = lose_u64[pass_mask]
+                    part["keep"] = keep_u64[pass_mask]
+                    part["agreement"] = agreements[pass_mask]
+                    passing_chunks.append(part)
+                fail_idx = np.flatnonzero(~pass_mask)
+                if len(fail_idx):
+                    prefilter_count += len(fail_idx)
+                    fail_lose = lose_u64[fail_idx].tolist()
+                    fail_keep = keep_u64[fail_idx].tolist()
+                    fail_fids = lose_fids[fail_idx].tolist()
+                    fail_agr = agreements[fail_idx].tolist()
+                    for lose, keep, fid, agr in zip(
+                        fail_lose, fail_keep, fail_fids, fail_agr
+                    ):
+                        cat = file_cats[fid]
+                        skey = _sample_key(lose, keep)
+                        entry = (-skey, lose, keep, float(agr))
+                        heap = prefilter_heaps[cat]
+                        if len(heap) < 100:
+                            heapq.heappush(heap, entry)
+                        elif entry[:3] > heap[0][:3]:
+                            heapq.heapreplace(heap, entry)
+
+        passing = (
+            np.concatenate(passing_chunks)
+            if len(passing_chunks) > 1
+            else (passing_chunks[0] if passing_chunks else np.empty(0, dtype=PASSING))
+        )
+        del passing_chunks
+
+        prefilter_audit = []
+        audit_docs = []
+        for cat in sorted(prefilter_heaps):
+            for neg_key, lose, keep, agr in prefilter_heaps[cat]:
+                prefilter_audit.append(
+                    {
+                        "category": cat,
+                        "lose": lose,
+                        "keep": keep,
+                        "estimated_jaccard": agr,
+                        "sample_key": -neg_key,
+                    }
+                )
+                audit_docs.append(lose)
+                audit_docs.append(keep)
+
+        doc_parts = []
+        if len(passing):
+            doc_parts.append(passing["lose"])
+            doc_parts.append(passing["keep"])
+        if audit_docs:
+            doc_parts.append(np.array(audit_docs, dtype=U64))
+        needed_docs = (
+            np.unique(np.concatenate(doc_parts))
+            if doc_parts
+            else np.empty(0, dtype=U64)
+        )
+        if len(needed_docs):
+            needed_fids = needed_docs >> np.uint64(32)
+            needed_offsets = np.searchsorted(
+                needed_fids,
+                np.arange(num_files + 1, dtype=np.uint64),
+                side="left",
+            ).astype(U64)
+        else:
+            needed_offsets = np.zeros(num_files + 1, dtype=U64)
+
+        stats["prefilter"] = prefilter_count
+        stats["passing"] = len(passing)
+        stats["needed_docs"] = len(needed_docs)
+        write_array(temporary / "passing.bin", passing)
+        write_array(temporary / "needed_docs.bin", needed_docs)
+        write_array(temporary / "needed_offsets.bin", needed_offsets)
+        atomic_json(temporary / "prefilter_audit.json", prefilter_audit)
+        return finish_job(output, "verify_plan", shard, temporary, stats)
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+
+
+def extract_verify_file(task):
+    """Read each source Parquet file at most once to extract normalized candidate texts."""
+    output, file_id = task
+    plan = plan_at(output)
+    shards = plan["shards"]
+    temporary = begin_job(output, "verify_extract", file_id)
+    try:
+        row_chunks = []
+        for shard in range(shards):
+            plan_dir = job_path(output, "verify_plan", shard)
+            offsets = np.frombuffer(
+                (plan_dir / "needed_offsets.bin").read_bytes(), dtype=U64
+            )
+            start, end = int(offsets[file_id]), int(offsets[file_id + 1])
+            if end > start:
+                with (plan_dir / "needed_docs.bin").open("rb") as stream:
+                    stream.seek(start * 8)
+                    docs = np.frombuffer(stream.read((end - start) * 8), dtype=U64)
+                row_chunks.append((docs & np.uint64(MASK32)).astype(np.uint32))
+
+        if not row_chunks:
+            write_array(temporary / "index.bin", np.empty(0, dtype=EXTRACT_INDEX))
+            (temporary / "docs.bin").write_bytes(b"")
+            return finish_job(
+                output,
+                "verify_extract",
+                file_id,
+                temporary,
+                {"docs": 0, "row_groups": 0, "raw_bytes": 0, "comp_bytes": 0},
+            )
+
+        rows = np.unique(np.concatenate(row_chunks))
+        del row_chunks
+        source = validate_source(plan, file_id)
+        parquet = pq.ParquetFile(source)
+        try:
+            total_rows = parquet.metadata.num_rows
+            if int(rows[-1]) >= total_rows:
+                bad_doc = (int(file_id) << 32) | int(rows[-1])
+                raise RuntimeError(f"Candidate row outside input: {bad_doc}")
+            columns = columns_for(parquet)
+            single_text = is_single_text_column(columns)
+            is_code = plan["files"][file_id]["category"].startswith("code")
+
+            index_arr = np.empty(len(rows), dtype=EXTRACT_INDEX)
+            out_pos = 0
+            byte_offset = 0
+            raw_bytes = 0
+            rgs_decoded = 0
+            rg_start = 0
+            row_cursor = 0
+            n_rows = len(rows)
+
+            with (temporary / "docs.bin").open("wb", buffering=1024 * 1024) as docs_out:
+                for group in range(parquet.num_row_groups):
+                    rg_rows = parquet.metadata.row_group(group).num_rows
+                    rg_end = rg_start + rg_rows
+                    if row_cursor < n_rows and int(rows[row_cursor]) < rg_end:
+                        next_cursor = int(
+                            np.searchsorted(rows, rg_end, side="left")
+                        )
+                        target_rows = rows[row_cursor:next_cursor]
+                        row_cursor = next_cursor
+                        table = parquet.read_row_group(
+                            group, columns=columns, use_threads=False
+                        )
+                        rgs_decoded += 1
+                        col0 = table.column(0) if single_text else None
+                        local_all = (target_rows - rg_start).astype(
+                            np.int64, copy=False
+                        )
+                        for chunk_start in range(0, len(target_rows), 4096):
+                            chunk_end = chunk_start + 4096
+                            chunk_rows = target_rows[chunk_start:chunk_end]
+                            idx_arr = pa.array(
+                                local_all[chunk_start:chunk_end], type=pa.int64()
+                            )
+                            if single_text:
+                                raw_values = col0.take(idx_arr).to_pylist()
+                                texts = [
+                                    normalize(extract_single_text(val), is_code)
+                                    for val in raw_values
+                                ]
+                            else:
+                                raw_records = table.take(idx_arr).to_pylist()
+                                texts = [
+                                    normalize(extract(rec), is_code)
+                                    for rec in raw_records
+                                ]
+                            for row_id, text in zip(chunk_rows.tolist(), texts):
+                                raw = text.encode("utf-8")
+                                raw_len = len(raw)
+                                if raw_len:
+                                    comp = pa.compress(
+                                        raw, codec="zstd", asbytes=True
+                                    )
+                                    docs_out.write(comp)
+                                    comp_len = len(comp)
+                                else:
+                                    comp_len = 0
+                                index_arr[out_pos] = (
+                                    row_id,
+                                    byte_offset,
+                                    comp_len,
+                                    raw_len,
+                                    len(text),
+                                )
+                                out_pos += 1
+                                byte_offset += comp_len
+                                raw_bytes += raw_len
+                        del table, col0
+                    rg_start = rg_end
+                    if row_cursor >= n_rows:
+                        break
+        finally:
+            parquet.close()
+
+        validate_source(plan, file_id)
+        write_array(temporary / "index.bin", index_arr)
+        return finish_job(
+            output,
+            "verify_extract",
+            file_id,
+            temporary,
+            {
+                "docs": int(out_pos),
+                "row_groups": rgs_decoded,
+                "raw_bytes": raw_bytes,
+                "comp_bytes": byte_offset,
+            },
+        )
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+
+
+def _verify_extracted_shard(output, shard, plan, temporary):
+    """Verify shard pairs against single-pass extracted texts with zero-I/O length prefilter."""
+    plan_dir = job_path(output, "verify_plan", shard)
+    plan_stats = json.loads((plan_dir / "complete.json").read_text())["stats"]
+    passing = read_array(plan_dir / "passing.bin", PASSING)
+    prefilter_audit = json.loads((plan_dir / "prefilter_audit.json").read_text())
+
+    files = plan["files"]
+    file_cats = [item["category"] for item in files]
+    file_min_ratios = np.array(
+        [0.8 if cat.startswith("web") else 0.9 for cat in file_cats],
+        dtype=np.float64,
+    )
+
+    stats = Counter(candidates=plan_stats["candidates"], verified=0)
+    if plan_stats["prefilter"]:
+        stats["minhash_prefilter"] += plan_stats["prefilter"]
+    heaps = defaultdict(list)
+    deferred_heaps = defaultdict(list)
+
+    def push_deferred(category, skey, lose, keep, agreement, reason):
+        entry = (-skey, lose, keep, agreement, reason)
+        heap = deferred_heaps[category]
+        if len(heap) < 100:
+            heapq.heappush(heap, entry)
+        elif entry[:3] > heap[0][:3]:
+            heapq.heapreplace(heap, entry)
+
+    for rec in prefilter_audit:
+        push_deferred(
+            rec["category"],
+            rec["sample_key"],
+            rec["lose"],
+            rec["keep"],
+            rec["estimated_jaccard"],
+            "minhash_prefilter",
+        )
+
+    buffers = defaultdict(list)
+
+    def flush(file_id):
+        values = np.array(buffers[file_id], dtype=EDGE)
+        with (temporary / "edges" / f"{file_id:04d}.bin").open("ab") as stream:
+            values.tofile(stream)
+        buffers[file_id].clear()
+
+    feature_cache = OrderedDict()
+    code_cache = OrderedDict()
+    math_cache = OrderedDict()
+
+    def get_features(doc, text, category):
+        key = (doc, category)
+        cached = feature_cache.get(key)
+        if cached is not None:
+            feature_cache.move_to_end(key)
+            return cached
+        feats = _verify_features(text, category)
+        _lru_put(feature_cache, key, feats, limit=4096)
+        return feats
+
+    def get_code_tokens(doc, text, category):
+        key = (doc, category)
+        if key in code_cache:
+            code_cache.move_to_end(key)
+            return code_cache[key]
+        tokens = uncached_code_tokens(text, category)
+        _lru_put(code_cache, key, tokens, limit=512)
+        return tokens
+
+    def get_math_key(doc, text):
+        cached = math_cache.get(doc)
+        if cached is not None:
+            math_cache.move_to_end(doc)
+            return cached
+        mk = math_key(text)
+        _lru_put(math_cache, doc, mk, limit=1024)
+        return mk
+
+    with ExtractedTextReader(
+        {**plan, "output": output},
+        cache_bytes=256 * 1024**2,
+        batch_bytes=128 * 1024**2,
+    ) as reader:
+        if len(passing):
+            lose_u64 = passing["lose"]
+            keep_u64 = passing["keep"]
+            lose_fids = (lose_u64 >> np.uint64(32)).astype(np.int64)
+            len_l = reader.char_lengths_array(lose_u64)
+            len_r = reader.char_lengths_array(keep_u64)
+            empty_mask = (len_l == 0) | (len_r == 0)
+            len_min = np.minimum(len_l, len_r).astype(np.float64)
+            len_max = np.maximum(len_l, len_r).astype(np.float64)
+            safe_max = np.where(empty_mask, 1.0, len_max)
+            length_mask = (~empty_mask) & (
+                (len_min / safe_max) < file_min_ratios[lose_fids]
+            )
+            empty_count = int(empty_mask.sum())
+            length_count = int(length_mask.sum())
+            if empty_count:
+                stats["empty"] += empty_count
+            if length_count:
+                stats["length"] += length_count
+            fast_reject = empty_mask | length_mask
+            if np.any(fast_reject):
+                rej_idx = np.flatnonzero(fast_reject)
+                rej_lose = lose_u64[rej_idx].tolist()
+                rej_keep = keep_u64[rej_idx].tolist()
+                rej_fids = lose_fids[rej_idx].tolist()
+                rej_agr = passing["agreement"][rej_idx].tolist()
+                rej_empty = empty_mask[rej_idx].tolist()
+                for lose, keep, fid, agr, is_empty in zip(
+                    rej_lose, rej_keep, rej_fids, rej_agr, rej_empty
+                ):
+                    cat = file_cats[fid]
+                    skey = _sample_key(lose, keep)
+                    push_deferred(
+                        cat,
+                        skey,
+                        lose,
+                        keep,
+                        float(agr),
+                        "empty" if is_empty else "length",
+                    )
+            active = passing[~fast_reject]
+        else:
+            active = passing
+
+        batch_size = 4096
+        for start in range(0, len(active), batch_size):
+            batch = active[start : start + batch_size]
+            batch_lose = batch["lose"].tolist()
+            batch_keep = batch["keep"].tolist()
+            batch_agr = batch["agreement"].tolist()
+            needed = set(batch_lose) | set(batch_keep)
+            keep_counts = Counter(batch_keep)
+            lose_counts = Counter(batch_lose)
+            with reader.text_batch(needed) as texts:
+                for lose, keep, agr in zip(batch_lose, batch_keep, batch_agr):
+                    file_id = lose >> 32
+                    category = file_cats[file_id]
+                    left, right = texts.text(lose), texts.text(keep)
+                    lf = get_features(lose, left, category)
+                    rf = get_features(keep, right, category)
+                    extra = {}
+                    if category.startswith("code") and (
+                        keep_counts[keep] >= 2 or (keep, category) in code_cache
+                    ):
+                        extra["right_code_tokens"] = (
+                            lambda k=keep, r=right, c=category: get_code_tokens(
+                                k, r, c
+                            )
+                        )
+                    elif category.startswith("math"):
+                        if lose_counts[lose] >= 2 or lose in math_cache:
+                            extra["left_math_key"] = (
+                                lambda l_id=lose, l_txt=left: get_math_key(l_id, l_txt)
+                            )
+                        if keep_counts[keep] >= 2 or keep in math_cache:
+                            extra["right_math_key"] = (
+                                lambda k=keep, r=right: get_math_key(k, r)
+                            )
+                    matched, score, reason = verify_pair(
+                        left,
+                        right,
+                        category,
+                        left_features=lf,
+                        right_features=rf,
+                        **extra,
+                    )
+                    stats[reason] += 1
+                    skey = _sample_key(lose, keep)
+                    heap = heaps[category]
+                    if len(heap) < 100 or (-skey, lose, keep) > heap[0][:3]:
+                        sample_add(
+                            heaps,
+                            category,
+                            {
+                                "lose": lose,
+                                "keep": keep,
+                                "score": score,
+                                "estimated_jaccard": float(agr),
+                                "reason": reason,
+                                "matched": matched,
+                                "source_excerpt": left[:400],
+                                "kept_excerpt": right[:400],
+                            },
+                            key=skey,
+                        )
+                    if matched:
+                        buffers[file_id].append((lose, keep, score))
+                        if len(buffers[file_id]) >= 8192:
+                            flush(file_id)
+
+        # Populate excerpts only for deferred (prefilter/empty/length) records that beat final Top-100.
+        surviving_deferred = []
+        deferred_docs = set()
+        for category, def_heap in deferred_heaps.items():
+            cur_heap = heaps[category]
+            for neg_key, lose, keep, agr, reason in def_heap:
+                if len(cur_heap) < 100 or (neg_key, lose, keep) > cur_heap[0][:3]:
+                    surviving_deferred.append(
+                        (category, -neg_key, lose, keep, agr, reason)
+                    )
+                    deferred_docs.add(lose)
+                    deferred_docs.add(keep)
+        if surviving_deferred:
+            with reader.text_batch(deferred_docs) as texts:
+                for category, skey, lose, keep, agr, reason in surviving_deferred:
+                    sample_add(
+                        heaps,
+                        category,
+                        {
+                            "lose": lose,
+                            "keep": keep,
+                            "score": 0.0,
+                            "estimated_jaccard": float(agr),
+                            "reason": reason,
+                            "matched": False,
+                            "source_excerpt": texts.text(lose)[:400],
+                            "kept_excerpt": texts.text(keep)[:400],
+                        },
+                        key=skey,
+                    )
+
+    for file_id, buffer in buffers.items():
+        if buffer:
+            flush(file_id)
+    atomic_json(
+        temporary / "samples.json",
+        {category: [entry[3] for entry in heap] for category, heap in heaps.items()},
+    )
+    return finish_job(output, "verify", shard, temporary, dict(stats))
+
+
+def verify_shard(task):
+    output, shard = task
+    plan = plan_at(output)
     temporary = begin_job(output, "verify", shard)
     try:
         (temporary / "edges").mkdir()
+        if completed(output, "verify_plan", shard):
+            return _verify_extracted_shard(output, shard, plan, temporary)
+        arrays = [
+            read_array(
+                job_path(output, "candidates", bucket) / f"part-{shard:04d}.bin", PAIR
+            )
+            for bucket in range(plan["shards"])
+        ]
+        pairs = np.unique(np.concatenate(arrays))
+        del arrays
         stats = Counter(candidates=len(pairs), verified=0)
         heaps = defaultdict(list)
         buffers = defaultdict(list)
@@ -1577,6 +2290,24 @@ def run(args):
                 "candidates",
                 reduce_buckets,
                 list(range(plan["shards"])),
+                workers,
+                budget,
+                pool=shared_pool,
+            )
+            stage_jobs(
+                output,
+                "verify_plan",
+                verify_plan_shard,
+                list(range(plan["shards"])),
+                workers,
+                budget,
+                pool=shared_pool,
+            )
+            stage_jobs(
+                output,
+                "verify_extract",
+                extract_verify_file,
+                plan["selected"],
                 workers,
                 budget,
                 pool=shared_pool,

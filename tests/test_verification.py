@@ -1,6 +1,8 @@
 """Bounded verification text batches and exact uint64 signature lookup."""
 
 from collections import Counter, defaultdict
+import json
+import shutil
 from unittest.mock import patch
 
 import numpy as np
@@ -215,3 +217,228 @@ class VerificationTests(DatautilTestCase):
         self.assertEqual(len(heaps["web2_en"]), 100)
         self.assertEqual(len(decoded_groups), 101)
         self.assertTrue(all(entry[3]["source_excerpt"] for entry in heaps["web2_en"]))
+
+    def test_extracted_verify_matches_direct_parquet_byte_for_byte(self):
+        prose_en = " ".join(
+            f"section{i} explains architecture{i} and detail{i} clearly."
+            for i in range(45)
+        )
+        prose_zh = "".join(
+            f"这是第{i}段关于系统架构设计与性能优化的详细中文说明内容。"
+            for i in range(25)
+        )
+        code_base = "\n".join(f"item_{i} = value_{i} + {i}" for i in range(60))
+        math_base = prose_en + " Compute $x + y = 10$."
+
+        en_rows = [
+            {"content": prose_en},
+            {"content": prose_en + " minor extra"},
+            {"content": ""},
+            {"content": "too short"},
+            {"content": prose_en[:200]},
+            {"content": " ".join(f"different{i} topic{i} payload{i} item{i}" for i in range(45))},
+        ]
+        # Add 125 extra rows to trigger >100 prefilter + length audit evictions across 2 shards
+        for idx in range(125):
+            if idx % 3 == 0:
+                en_rows.append({"content": prose_en[: 120 + (idx % 40)]})
+            else:
+                en_rows.append({"content": prose_en + f" suffix variant {idx}"})
+
+        zh_rows = [
+            {"content": prose_zh},
+            {"content": prose_zh + "补充说明"},
+            {"content": "".join(f"完全不同的第{i}段测试数据内容示例说明文字。" for i in range(25))},
+        ]
+        code_rows = [
+            {"content": code_base + "\n# first comment\n"},
+            {"content": code_base + "\n# second comment\n"},
+            {"content": code_base + "\nanswer = 99\n"},
+        ]
+        math_rows = [
+            {"content": math_base + " Final answer: 42."},
+            {"content": math_base + " Final answer: 42. Checked."},
+            {"content": math_base + " Final answer: 43."},
+        ]
+
+        datasets = [
+            ("web2_en", "en.parquet", en_rows),
+            ("web2_zh", "zh.parquet", zh_rows),
+            ("code2_py", "code.parquet", code_rows),
+            ("math2", "math.parquet", math_rows),
+        ]
+        raw_root = self.root / "raw"
+        raw_root.mkdir()
+        file_entries = []
+        for cat, name, rows in datasets:
+            path = raw_root / name
+            pq.write_table(pa.Table.from_pylist(rows), path, row_group_size=2)
+            pf = pq.ParquetFile(path)
+            rg_count = pf.num_row_groups
+            pf.close()
+            file_entries.append(
+                {
+                    "category": cat,
+                    "output_file": name,
+                    "bytes": path.stat().st_size,
+                    "mtime_ns": path.stat().st_mtime_ns,
+                    "rows": len(rows),
+                    "row_groups": rg_count,
+                }
+            )
+
+        def build_stage_root(name):
+            out = self.root / name
+            out.mkdir()
+            plan = {
+                "schema": "4",
+                "pipeline_code_sha256": pipeline.code_identity(),
+                "raw_root": str(raw_root),
+                "shards": 2,
+                "ranks": [0, 1, 2, 3],
+                "selected": [0, 1, 2, 3],
+                "files": file_entries,
+            }
+            pipeline.atomic_json(out / "plan.json", plan)
+            # Write signatures: make prefilter fail on odd rows >= 6 in web2_en, pass on others.
+            for fid, (_, _, rows) in enumerate(datasets):
+                sigs = np.zeros(len(rows), dtype=pipeline.SIGNATURE)
+                for row in range(len(rows)):
+                    sigs[row]["doc"] = (fid << 32) | row
+                    if fid == 0 and row >= 6 and row % 2 == 1:
+                        sigs[row]["signature"] = row
+                    else:
+                        sigs[row]["signature"] = 7
+                sig_dir = pipeline.job_path(out, "signatures", fid)
+                sig_dir.mkdir(parents=True)
+                sigs.tofile(sig_dir / "signatures.bin")
+            # Build candidate pairs across 2 verify shards.
+            shard_pairs = [[], []]
+            for row in range(1, len(en_rows)):
+                shard_pairs[row % 2].append(((0 << 32) | row, (0 << 32) | 0))
+            for fid, (_, _, rows) in enumerate(datasets[1:], start=1):
+                for row in range(1, len(rows)):
+                    shard_pairs[row % 2].append(((fid << 32) | row, (fid << 32) | 0))
+            for bucket in range(2):
+                cand_dir = pipeline.job_path(out, "candidates", bucket)
+                cand_dir.mkdir(parents=True)
+                for target_shard in range(2):
+                    subset = shard_pairs[target_shard] if bucket == 0 else []
+                    arr = np.array(subset, dtype=pipeline.PAIR)
+                    arr.tofile(cand_dir / f"part-{target_shard:04d}.bin")
+            return out
+
+        pipeline.plan_at.cache_clear()
+        direct_out = build_stage_root("direct")
+        extracted_out = build_stage_root("extracted")
+
+        direct_stats = [pipeline.verify_shard((str(direct_out), s)) for s in range(2)]
+
+        for s in range(2):
+            pipeline.verify_plan_shard((str(extracted_out), s))
+
+        extract_reads = []
+        original_rg = pq.ParquetFile.read_row_group
+        current_fid = [-1]
+
+        def track_extract(parquet, group, **kwargs):
+            extract_reads.append((current_fid[0], group))
+            return original_rg(parquet, group, **kwargs)
+
+        with patch.object(pq.ParquetFile, "read_row_group", track_extract):
+            for fid in range(4):
+                current_fid[0] = fid
+                pipeline.extract_verify_file((str(extracted_out), fid))
+        # Every (file_id, row_group) decoded at most once during single-pass extraction.
+        self.assertEqual(len(extract_reads), len(set(extract_reads)))
+
+        verify_reads = []
+
+        def track_verify(parquet, group, **kwargs):
+            verify_reads.append(group)
+            return original_rg(parquet, group, **kwargs)
+
+        with patch.object(pq.ParquetFile, "read_row_group", track_verify):
+            extracted_stats = [
+                pipeline.verify_shard((str(extracted_out), s)) for s in range(2)
+            ]
+        # Zero Parquet reads during verify_shard when extracted texts exist.
+        self.assertEqual(verify_reads, [])
+
+        for s in range(2):
+            self.assertEqual(extracted_stats[s], direct_stats[s])
+            d_edges = sorted((direct_out / "verify" / f"{s:04d}" / "edges").glob("*.bin"))
+            e_edges = sorted((extracted_out / "verify" / f"{s:04d}" / "edges").glob("*.bin"))
+            self.assertEqual([p.name for p in e_edges], [p.name for p in d_edges])
+            for dp, ep in zip(d_edges, e_edges):
+                self.assertEqual(ep.read_bytes(), dp.read_bytes())
+            d_samples = json.loads(
+                (direct_out / "verify" / f"{s:04d}" / "samples.json").read_text()
+            )
+            e_samples = json.loads(
+                (extracted_out / "verify" / f"{s:04d}" / "samples.json").read_text()
+            )
+            self.assertEqual(set(e_samples), set(d_samples))
+            for cat in d_samples:
+                self.assertEqual(
+                    sorted(e_samples[cat], key=lambda item: item["sample_key"]),
+                    sorted(d_samples[cat], key=lambda item: item["sample_key"]),
+                )
+
+    def test_extracted_reader_cache_eviction_spill_and_cleanup(self):
+        rows = [{"content": ""}] + [
+            {"content": f"中文测试文档 {index} " + "x" * 100} for index in range(1, 8)
+        ]
+        path = self.root / "extract_src.parquet"
+        pq.write_table(pa.Table.from_pylist(rows), path, row_group_size=3)
+        out = self.root / "extract_out"
+        out.mkdir()
+        plan = {
+            "schema": "4",
+            "pipeline_code_sha256": pipeline.code_identity(),
+            "raw_root": str(self.root),
+            "output": str(out),
+            "shards": 1,
+            "ranks": [0],
+            "selected": [0],
+            "files": [
+                {
+                    "category": "web2_zh",
+                    "output_file": path.name,
+                    "bytes": path.stat().st_size,
+                    "mtime_ns": path.stat().st_mtime_ns,
+                    "rows": len(rows),
+                    "row_groups": 3,
+                }
+            ],
+        }
+        pipeline.plan_at.cache_clear()
+        pipeline.atomic_json(out / "plan.json", plan)
+        plan_dir = pipeline.job_path(out, "verify_plan", 0)
+        plan_dir.mkdir(parents=True)
+        needed = np.arange(len(rows), dtype=pipeline.U64)
+        pipeline.write_array(plan_dir / "needed_docs.bin", needed)
+        pipeline.write_array(
+            plan_dir / "needed_offsets.bin", np.array([0, len(rows)], dtype=pipeline.U64)
+        )
+        pipeline.extract_verify_file((str(out), 0))
+
+        with pipeline.ExtractedTextReader(plan, cache_bytes=100, batch_bytes=1) as reader:
+            lengths = reader.char_lengths_array(needed)
+            self.assertEqual(lengths.tolist(), [len(r["content"]) for r in rows])
+            with self.assertRaisesRegex(RuntimeError, "no extracted text"):
+                reader.char_lengths_array(np.array([99], dtype=pipeline.U64))
+            with self.assertRaisesRegex(ValueError, "stop"):
+                with reader.text_batch(range(len(rows))) as batch:
+                    spill = batch.spill
+                    self.assertIsNotNone(spill)
+                    self.assertLessEqual(batch.memory_bytes, 1)
+                    self.assertLessEqual(reader.document_bytes, 100)
+                    for doc in range(len(rows)):
+                        self.assertEqual(batch.text(doc), rows[doc]["content"])
+                    raise ValueError("stop")
+            self.assertTrue(spill.closed)
+            self.assertEqual(reader.text(0), "")
+            self.assertEqual(reader.text(3), rows[3]["content"])
+        # Verify mmaps and streams are closed cleanly (Windows-safe unlink).
+        shutil.rmtree(out / "verify_extract")
