@@ -168,3 +168,50 @@ class VerificationTests(DatautilTestCase):
                 ),
                 sorted(expected_audit, key=lambda item: item["sample_key"]),
             )
+
+    def test_verify_candidates_defers_prefilter_audit_row_group_reads(self):
+        rows = [{"content": f"unique document {index} " * 10} for index in range(160)]
+        path = self.root / "rgs.parquet"
+        pq.write_table(pa.Table.from_pylist(rows), path, row_group_size=1)
+        plan = {
+            "raw_root": str(self.root),
+            "output": str(self.root),
+            "ranks": [0],
+            "files": [
+                {
+                    "category": "web2_en",
+                    "output_file": path.name,
+                    "bytes": path.stat().st_size,
+                    "mtime_ns": path.stat().st_mtime_ns,
+                }
+            ],
+        }
+        pairs = np.array([(index, 0) for index in range(1, 151)], dtype=pipeline.PAIR)
+        signatures = {0: np.zeros(128, dtype=np.uint32)}
+        for index in range(1, 151):
+            signatures[index] = np.full(128, index, dtype=np.uint32)
+
+        decoded_groups = []
+        original = pq.ParquetFile.read_row_group
+
+        def tracked(parquet, group, **kwargs):
+            decoded_groups.append(group)
+            return original(parquet, group, **kwargs)
+
+        stats = Counter(candidates=len(pairs), verified=0)
+        heaps = defaultdict(list)
+        with (
+            patch.object(pq.ParquetFile, "read_row_group", tracked),
+            patch.object(
+                pipeline.TextReader, "signature", lambda _self, doc: signatures[int(doc)]
+            ),
+            pipeline.TextReader(plan) as reader,
+        ):
+            edges = list(
+                pipeline.verify_candidates(plan, pairs, reader, stats, heaps, batch_size=10)
+            )
+        self.assertEqual(edges, [])
+        self.assertEqual(stats["minhash_prefilter"], 150)
+        self.assertEqual(len(heaps["web2_en"]), 100)
+        self.assertEqual(len(decoded_groups), 101)
+        self.assertTrue(all(entry[3]["source_excerpt"] for entry in heaps["web2_en"]))

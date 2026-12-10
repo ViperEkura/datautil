@@ -1,8 +1,10 @@
 """Stable document adapters for the staged, verified Parquet dedup pipeline."""
 
-import json
-import re
 from functools import lru_cache
+import json
+import os
+import re
+import tempfile
 
 TEXT_FIELDS = (
     "full_content",
@@ -29,11 +31,29 @@ FALLBACK_FIELDS = (
     "output",
     "test",
 )
+_TEXT_FIELD_SET = frozenset(TEXT_FIELDS)
+_FALLBACK_FIELD_SET = frozenset(FALLBACK_FIELDS)
 CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 WORD = re.compile(r"\w+", re.UNICODE)
 NUMBER = re.compile(r"(?<!\w)[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
 FORMULA = re.compile(r"\$\$.*?\$\$|\$[^$\n]+\$|\\\[.*?\\\]|\\\(.*?\\\)", re.DOTALL)
+_MATH_CRITICAL = re.compile(
+    r"\b\w*\d\w*\b|\b[^\W\d_]\b|\\[a-zA-Z]+|[=<>+\-*/^]|[≤≥≠±√∑∫]"
+)
+_MATH_ANSWER = re.compile(
+    r"(?:final\s+answer|answer|result)\s*[:=]\s*([^\n]{1,200})", re.IGNORECASE
+)
 SCHEMA_VERSION = "4"
+_UNSET = object()
+
+
+def is_single_text_column(columns):
+    """Return True when Parquet column extraction reduces to a single plain text column."""
+    return len(columns) == 1 and columns[0] in _TEXT_FIELD_SET
+
+
+def extract_single_text(value):
+    return value if isinstance(value, str) and value and not value.isspace() else ""
 
 
 def extract(row):
@@ -90,7 +110,10 @@ def normalize(text, is_code):
     # Whitespace inside literals and line continuations can change code behavior.
     if is_code:
         return text
-    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if "\x00" in text:
+        text = text.replace("\x00", "")
     return " ".join(text.split())
 
 
@@ -111,12 +134,19 @@ def content_features(text, category):
         text = text.casefold()
     if category.endswith("_zh"):
         chars = "".join(WORD.findall(text))
-        return {chars[i : i + 20] for i in range(max(0, len(chars) - 19))}
+        n = len(chars)
+        if n < 20:
+            return set()
+        return {chars[i : i + 20] for i in range(n - 19)}
     words = WORD.findall(text)
-    return {" ".join(words[i : i + 5]) for i in range(max(0, len(words) - 4))}
+    if len(words) < 5:
+        return set()
+    return set(
+        map(" ".join, zip(words, words[1:], words[2:], words[3:], words[4:]))
+    )
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=256)
 def cached_features(text, category):
     return content_features(text, category)
 
@@ -195,8 +225,22 @@ def uncached_code_tokens(text, category):
         return None
 
 
-def code_equal(left, right, category):
+def code_equal(left, right, category, *, right_tokens=_UNSET):
     """Stop lexing as soon as a meaningful token differs."""
+    if right_tokens is not _UNSET:
+        if not right_tokens:
+            return False
+        limit = len(right_tokens)
+        index = 0
+        try:
+            for token in code_token_stream(left, category):
+                if index >= limit or token != right_tokens[index]:
+                    return False
+                index += 1
+        except ValueError:
+            return False
+        return index == limit
+
     from itertools import zip_longest
 
     sentinel = object()
@@ -216,54 +260,89 @@ def code_equal(left, right, category):
 
 
 def math_key(text):
-    critical = re.findall(
-        r"\b\w*\d\w*\b|\b[^\W\d_]\b|\\[a-zA-Z]+|[=<>+\-*/^]|[≤≥≠±√∑∫]", text
-    )
-    answers = re.findall(
-        r"(?:final\s+answer|answer|result)\s*[:=]\s*([^\n]{1,200})", text, re.IGNORECASE
-    )
     return (
         tuple(NUMBER.findall(text)),
-        tuple(critical),
+        tuple(_MATH_CRITICAL.findall(text)),
         tuple("".join(value.split()) for value in FORMULA.findall(text)),
-        tuple(answers),
+        tuple(_MATH_ANSWER.findall(text)),
     )
 
 
-def verify_pair(left, right, category):
+def verify_pair(
+    left,
+    right,
+    category,
+    *,
+    left_features=None,
+    right_features=None,
+    right_code_tokens=_UNSET,
+    left_math_key=None,
+    right_math_key=None,
+):
     if not left or not right:
         return False, 0.0, "empty"
     minimum_ratio = 0.8 if category.startswith("web") else 0.9
-    if min(len(left), len(right)) / max(len(left), len(right)) < minimum_ratio:
+    len_left, len_right = len(left), len(right)
+    if (
+        (len_left if len_left < len_right else len_right)
+        / (len_right if len_left < len_right else len_left)
+    ) < minimum_ratio:
         return False, 0.0, "length"
-    feature_left = cached_features if len(left) <= 100000 else content_features
-    feature_right = cached_features if len(right) <= 100000 else content_features
-    a, b = feature_left(left, category), feature_right(right, category)
-    if min(len(a), len(b)) < 20:
+    if left_features is None:
+        left_features = (
+            cached_features(left, category)
+            if len_left <= 100000
+            else content_features(left, category)
+        )
+    if right_features is None:
+        right_features = (
+            cached_features(right, category)
+            if len_right <= 100000
+            else content_features(right, category)
+        )
+    if min(len(left_features), len(right_features)) < 20:
         return False, 0.0, "short"
-    intersection = len(a & b)
-    score = intersection / (len(a) + len(b) - intersection)
+    intersection = len(left_features & right_features)
+    score = intersection / (len(left_features) + len(right_features) - intersection)
     threshold = 0.9 if category.startswith("web") else 0.95
     if score < threshold:
         return False, score, "content"
     if category.startswith("code"):
-        if not code_equal(left, right, category):
+        tokens_arg = (
+            right_code_tokens()
+            if callable(right_code_tokens)
+            else right_code_tokens
+        )
+        if not code_equal(left, right, category, right_tokens=tokens_arg):
             return False, score, "code_changed"
-    if category.startswith("math") and math_key(left) != math_key(right):
-        return False, score, "math_changed"
+    if category.startswith("math"):
+        lk = left_math_key if left_math_key is not None else math_key(left)
+        rk = (
+            right_math_key()
+            if callable(right_math_key)
+            else (right_math_key if right_math_key is not None else math_key(right))
+        )
+        if lk != rk:
+            return False, score, "math_changed"
     return True, score, "verified"
 
 
 def atomic_json(path, value):
-    import os
-
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        stream.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix="." + path.name + ".", suffix=".tmp", dir=path.parent
+    )
+    os.close(fd)
+    temporary = path.with_name(os.path.basename(tmp_name))
+    try:
+        with temporary.open("w", encoding="utf-8") as stream:
+            stream.write(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
 
 
 def ordered_files(manifest):

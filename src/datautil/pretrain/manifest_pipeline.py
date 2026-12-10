@@ -5,6 +5,7 @@ import hashlib
 import heapq
 import json
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -31,10 +32,14 @@ from datautil.pretrain.manifest_index import (
     atomic_json,
     content_features,
     extract,
+    extract_single_text,
+    is_single_text_column,
+    math_key,
     near_group,
     normalize,
     ordered_files,
     processing_order,
+    uncached_code_tokens,
     verify_pair,
 )
 
@@ -54,6 +59,9 @@ STAGES = (
     "candidates",
     "verify",
 )
+_TRIU_CACHE = {size: np.triu_indices(size, k=1) for size in range(2, 33)}
+_AUDIT_PERSON = b"dedup-audit-v4"
+_VERIFY_CACHE_MAX_ITEMS = 2048
 
 
 @lru_cache(maxsize=4)
@@ -140,6 +148,63 @@ def append_parts(path, values, parts):
             values[start:end].tofile(stream)
 
 
+class ShardedBinWriter:
+    """Buffer partitioned numpy records per shard to avoid per-batch open/close churn."""
+
+    def __init__(self, directory, shards, dtype, flush_bytes=262144):
+        self.directory = Path(directory)
+        self.shards = shards
+        self.itemsize = np.dtype(dtype).itemsize
+        self.flush_items = max(1, flush_bytes // self.itemsize)
+        self._buffers = [[] for _ in range(shards)]
+        self._counts = [0] * shards
+
+    def write(self, values, parts):
+        if not len(values):
+            return
+        order = np.argsort(parts, kind="stable")
+        sorted_parts = parts[order]
+        sorted_values = values[order]
+        change = np.flatnonzero(sorted_parts[1:] != sorted_parts[:-1]) + 1
+        starts = np.empty(len(change) + 1, dtype=np.intp)
+        ends = np.empty(len(change) + 1, dtype=np.intp)
+        starts[0] = 0
+        starts[1:] = change
+        ends[:-1] = change
+        ends[-1] = len(sorted_parts)
+        buffers = self._buffers
+        counts = self._counts
+        flush_items = self.flush_items
+        for start, end in zip(starts.tolist(), ends.tolist()):
+            part = int(sorted_parts[start])
+            chunk = sorted_values[start:end]
+            buffers[part].append(chunk)
+            counts[part] += len(chunk)
+            if counts[part] >= flush_items:
+                self._flush_part(part)
+
+    def _flush_part(self, part):
+        chunks = self._buffers[part]
+        if not chunks:
+            return
+        with (self.directory / f"part-{part:04d}.bin").open("ab") as stream:
+            for chunk in chunks:
+                chunk.tofile(stream)
+        chunks.clear()
+        self._counts[part] = 0
+
+    def close(self):
+        for part in range(self.shards):
+            if self._buffers[part]:
+                self._flush_part(part)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
 def columns_for(parquet):
     columns = [
         name
@@ -165,35 +230,63 @@ def prepare_file(task):
     plan = plan_at(output)
     item = plan["files"][file_id]
     parquet = pq.ParquetFile(validate_source(plan, file_id))
+    columns = columns_for(parquet)
+    single_text = is_single_text_column(columns)
     temporary = begin_job(output, "prepare", file_id)
-    stats = Counter(rows=0, valid=0, filtered=0)
-    is_code = item["category"].startswith("code")
-    for batch in parquet.iter_batches(
-        batch_size=2048, columns=columns_for(parquet), use_threads=False
-    ):
-        records = []
-        for row in batch.to_pylist():
-            row_num = stats["rows"]
-            stats["rows"] += 1
-            text = normalize(extract(row), is_code)
-            if (
-                len(text) < (30 if is_code else 50)
-                or CTRL.search(text)
-                or "\ufffd" in text
+    try:
+        stats = Counter(rows=0, valid=0, filtered=0)
+        is_code = item["category"].startswith("code")
+        min_len = 30 if is_code else 50
+        file_prefix = file_id << 32
+        shards = plan["shards"]
+        ctrl_search = CTRL.search
+        unpack_u64x2 = struct.Struct("<QQ").unpack
+        blake2b = hashlib.blake2b
+        with ShardedBinWriter(temporary, shards, EXACT) as writer:
+            for batch in parquet.iter_batches(
+                batch_size=2048, columns=columns, use_threads=False
             ):
-                stats["filtered"] += 1
-                continue
-            h0, h1 = struct.unpack(
-                "<QQ", hashlib.blake2b(text.encode(), digest_size=16).digest()
-            )
-            records.append((h0, h1, (file_id << 32) | row_num))
-        values = np.array(records, dtype=EXACT)
-        stats["valid"] += len(values)
-        append_parts(temporary, values, values["h0"] % plan["shards"])
-    if stats["rows"] != item["rows"]:
-        raise RuntimeError(f"Parquet row count changed: file {file_id}")
-    validate_source(plan, file_id)
-    return finish_job(output, "prepare", file_id, temporary, dict(stats))
+                records = []
+                append_rec = records.append
+                row_num = stats["rows"]
+                filtered = 0
+                if single_text:
+                    raw_items = batch.column(0).to_pylist()
+                    for raw_val in raw_items:
+                        text = normalize(extract_single_text(raw_val), is_code)
+                        if len(text) < min_len or ctrl_search(text) or "\ufffd" in text:
+                            filtered += 1
+                        else:
+                            h0, h1 = unpack_u64x2(
+                                blake2b(text.encode(), digest_size=16).digest()
+                            )
+                            append_rec((h0, h1, file_prefix | row_num))
+                        row_num += 1
+                else:
+                    for row in batch.to_pylist():
+                        text = normalize(extract(row), is_code)
+                        if len(text) < min_len or ctrl_search(text) or "\ufffd" in text:
+                            filtered += 1
+                        else:
+                            h0, h1 = unpack_u64x2(
+                                blake2b(text.encode(), digest_size=16).digest()
+                            )
+                            append_rec((h0, h1, file_prefix | row_num))
+                        row_num += 1
+                stats["rows"] = row_num
+                stats["filtered"] += filtered
+                if records:
+                    values = np.array(records, dtype=EXACT)
+                    stats["valid"] += len(values)
+                    writer.write(values, values["h0"] % shards)
+        parquet.close()
+        if stats["rows"] != item["rows"]:
+            raise RuntimeError(f"Parquet row count changed: file {file_id}")
+        validate_source(plan, file_id)
+        return finish_job(output, "prepare", file_id, temporary, dict(stats))
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
 
 
 def reduce_exact(task):
@@ -208,33 +301,42 @@ def reduce_exact(task):
     records = np.concatenate(arrays) if arrays else np.empty(0, dtype=EXACT)
     del arrays
     temporary = begin_job(output, "exact", shard)
-    stats = {"rows": len(records), "kept": 0, "exact": 0}
-    if len(records):
-        ranks = np.array(plan["ranks"], dtype=np.uint32)
-        order = np.lexsort(
-            (records["doc"], ranks[records["doc"] >> 32], records["h1"], records["h0"])
-        )
-        records = records[order]
-        first = np.r_[
-            True,
-            (records["h0"][1:] != records["h0"][:-1])
-            | (records["h1"][1:] != records["h1"][:-1]),
-        ]
-        starts = np.maximum.accumulate(np.where(first, np.arange(len(records)), 0))
-        duplicates = np.empty(int((~first).sum()), dtype=PAIR)
-        duplicates["lose"] = records["doc"][~first]
-        duplicates["keep"] = records["doc"][starts[~first]]
-        write_array(temporary / "duplicates.bin", duplicates)
-        docs = np.sort(records["doc"][first])
-        ids = docs >> 32
-        boundaries = np.r_[0, np.flatnonzero(ids[1:] != ids[:-1]) + 1, len(docs)]
-        for start, end in zip(boundaries[:-1], boundaries[1:]):
-            write_array(
-                temporary / "keep" / f"{int(ids[start]):04d}.u64",
-                (docs[start:end] & MASK32).astype(U64),
+    try:
+        stats = {"rows": len(records), "kept": 0, "exact": 0}
+        if len(records):
+            ranks = np.array(plan["ranks"], dtype=np.uint32)
+            order = np.lexsort(
+                (
+                    records["doc"],
+                    ranks[records["doc"] >> 32],
+                    records["h1"],
+                    records["h0"],
+                )
             )
-        stats.update(kept=len(docs), exact=len(duplicates))
-    return finish_job(output, "exact", shard, temporary, stats)
+            records = records[order]
+            first = np.r_[
+                True,
+                (records["h0"][1:] != records["h0"][:-1])
+                | (records["h1"][1:] != records["h1"][:-1]),
+            ]
+            starts = np.maximum.accumulate(np.where(first, np.arange(len(records)), 0))
+            duplicates = np.empty(int((~first).sum()), dtype=PAIR)
+            duplicates["lose"] = records["doc"][~first]
+            duplicates["keep"] = records["doc"][starts[~first]]
+            write_array(temporary / "duplicates.bin", duplicates)
+            docs = np.sort(records["doc"][first])
+            ids = docs >> 32
+            boundaries = np.r_[0, np.flatnonzero(ids[1:] != ids[:-1]) + 1, len(docs)]
+            for start, end in zip(boundaries[:-1], boundaries[1:]):
+                write_array(
+                    temporary / "keep" / f"{int(ids[start]):04d}.u64",
+                    (docs[start:end] & MASK32).astype(U64),
+                )
+            stats.update(kept=len(docs), exact=len(duplicates))
+        return finish_job(output, "exact", shard, temporary, stats)
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
 
 
 def gather_exact_keep(task):
@@ -252,8 +354,12 @@ def gather_exact_keep(task):
     ):
         raise RuntimeError(f"Invalid exact keep rows for file {file_id}")
     temporary = begin_job(output, "exact_keep", file_id)
-    write_array(temporary / "rows.u64", rows)
-    return finish_job(output, "exact_keep", file_id, temporary, {"kept": len(rows)})
+    try:
+        write_array(temporary / "rows.u64", rows)
+        return finish_job(output, "exact_keep", file_id, temporary, {"kept": len(rows)})
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
 
 
 def signature_for(features, sketch):
@@ -265,49 +371,74 @@ def signature_file(task):
     plan = plan_at(output)
     item = plan["files"][file_id]
     temporary = begin_job(output, "signatures", file_id)
-    stats = Counter(rows=0, skipped_short=0)
-    if near_group(item["category"]) is None:
-        return finish_job(output, "signatures", file_id, temporary, dict(stats))
-    accepted = read_array(job_path(output, "exact_keep", file_id) / "rows.u64", U64)
-    parquet = pq.ParquetFile(validate_source(plan, file_id))
-    sketch = MinHashEncoder(num_perm=128, seed=42, hashfunc=zlib.crc32, scheme="legacy")
-    offset = 0
-    with (temporary / "signatures.bin").open("wb") as stream:
-        for group in range(parquet.num_row_groups):
-            count = parquet.metadata.row_group(group).num_rows
-            selected = accepted[
-                np.searchsorted(accepted, offset) : np.searchsorted(
-                    accepted, offset + count
+    try:
+        stats = Counter(rows=0, skipped_short=0)
+        category = item["category"]
+        if near_group(category) is None:
+            return finish_job(output, "signatures", file_id, temporary, dict(stats))
+        accepted = read_array(job_path(output, "exact_keep", file_id) / "rows.u64", U64)
+        parquet = pq.ParquetFile(validate_source(plan, file_id))
+        columns = columns_for(parquet)
+        single_text = is_single_text_column(columns)
+        is_code = category.startswith("code")
+        file_prefix = file_id << 32
+        sketch = MinHashEncoder(
+            num_perm=128, seed=42, hashfunc=zlib.crc32, scheme="legacy"
+        )
+        offset = 0
+        with (temporary / "signatures.bin").open("wb") as stream:
+            for group in range(parquet.num_row_groups):
+                count = parquet.metadata.row_group(group).num_rows
+                selected = accepted[
+                    np.searchsorted(accepted, offset) : np.searchsorted(
+                        accepted, offset + count
+                    )
+                ]
+                if not len(selected):
+                    offset += count
+                    continue
+                table = parquet.read_row_group(
+                    group, columns=columns, use_threads=False
                 )
-            ]
-            if not len(selected):
+                col0 = table.column(0) if single_text else None
+                for start in range(0, len(selected), 512):
+                    row_nums = selected[start : start + 512]
+                    indices = pa.array((row_nums - offset).astype(np.int64))
+                    records = np.empty(len(row_nums), dtype=SIGNATURE)
+                    used = 0
+                    if single_text:
+                        values = col0.take(indices).to_pylist()
+                        for row_num, raw_val in zip(row_nums.tolist(), values):
+                            text = normalize(extract_single_text(raw_val), is_code)
+                            features = content_features(text, category)
+                            if len(features) < 20:
+                                stats["skipped_short"] += 1
+                                continue
+                            records[used]["doc"] = file_prefix | row_num
+                            records[used]["signature"] = signature_for(features, sketch)
+                            used += 1
+                    else:
+                        rows = table.take(indices).to_pylist()
+                        for row_num, row in zip(row_nums.tolist(), rows):
+                            text = normalize(extract(row), is_code)
+                            features = content_features(text, category)
+                            if len(features) < 20:
+                                stats["skipped_short"] += 1
+                                continue
+                            records[used]["doc"] = file_prefix | row_num
+                            records[used]["signature"] = signature_for(features, sketch)
+                            used += 1
+                    if used:
+                        records[:used].tofile(stream)
+                        stats["rows"] += used
+                del table, col0
                 offset += count
-                continue
-            table = parquet.read_row_group(
-                group, columns=columns_for(parquet), use_threads=False
-            )
-            for start in range(0, len(selected), 512):
-                row_nums = selected[start : start + 512]
-                rows = table.take(
-                    pa.array((row_nums - offset).astype(np.int64))
-                ).to_pylist()
-                records = np.empty(len(rows), dtype=SIGNATURE)
-                used = 0
-                for row_num, row in zip(row_nums, rows):
-                    text = normalize(extract(row), item["category"].startswith("code"))
-                    features = content_features(text, item["category"])
-                    if len(features) < 20:
-                        stats["skipped_short"] += 1
-                        continue
-                    records[used]["doc"] = (file_id << 32) | int(row_num)
-                    records[used]["signature"] = signature_for(features, sketch)
-                    used += 1
-                records[:used].tofile(stream)
-                stats["rows"] += used
-            del table
-            offset += count
-    validate_source(plan, file_id)
-    return finish_job(output, "signatures", file_id, temporary, dict(stats))
+        parquet.close()
+        validate_source(plan, file_id)
+        return finish_job(output, "signatures", file_id, temporary, dict(stats))
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
 
 
 def band_keys(signatures, band, domain):
@@ -328,26 +459,37 @@ def bucket_file(task):
     output, file_id = task
     plan = plan_at(output)
     temporary = begin_job(output, "buckets", file_id)
-    source = job_path(output, "signatures", file_id) / "signatures.bin"
-    stats = {"rows": 0, "bucket_records": 0}
-    if not source.exists() or not source.stat().st_size:
+    try:
+        source = job_path(output, "signatures", file_id) / "signatures.bin"
+        stats = {"rows": 0, "bucket_records": 0}
+        if not source.exists() or not source.stat().st_size:
+            return finish_job(output, "buckets", file_id, temporary, stats)
+        values = np.memmap(source, dtype=SIGNATURE, mode="r")
+        try:
+            domain = plan["domains"][near_group(plan["files"][file_id]["category"])]
+            shards = plan["shards"]
+            with ShardedBinWriter(temporary, shards, BUCKET) as writer:
+                for start in range(0, len(values), 65536):
+                    block = values[start : start + 65536]
+                    sigs = block["signature"]
+                    docs = block["doc"]
+                    for band in range(16):
+                        keys = band_keys(sigs, band, domain)
+                        records = np.empty(len(block), dtype=BUCKET)
+                        (
+                            records["domain"],
+                            records["band"],
+                            records["key"],
+                            records["doc"],
+                        ) = (domain, band, keys, docs)
+                        writer.write(records, keys % shards)
+            stats.update(rows=len(values), bucket_records=len(values) * 16)
+        finally:
+            values._mmap.close()
         return finish_job(output, "buckets", file_id, temporary, stats)
-    values = np.memmap(source, dtype=SIGNATURE, mode="r")
-    domain = plan["domains"][near_group(plan["files"][file_id]["category"])]
-    for start in range(0, len(values), 65536):
-        block = values[start : start + 65536]
-        for band in range(16):
-            keys = band_keys(block["signature"], band, domain)
-            records = np.empty(len(block), dtype=BUCKET)
-            records["domain"], records["band"], records["key"], records["doc"] = (
-                domain,
-                band,
-                keys,
-                block["doc"],
-            )
-            append_parts(temporary, records, keys % plan["shards"])
-    stats.update(rows=len(values), bucket_records=len(values) * 16)
-    return finish_job(output, "buckets", file_id, temporary, stats)
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
 
 
 def reduce_buckets(task):
@@ -362,50 +504,112 @@ def reduce_buckets(task):
     records = np.concatenate(arrays)
     del arrays
     temporary = begin_job(output, "candidates", shard)
-    stats = Counter(
-        bucket_records=len(records), candidate_pairs=0, large_buckets=0, dense_buckets=0
-    )
-    if not len(records):
+    try:
+        stats = Counter(
+            bucket_records=len(records),
+            candidate_pairs=0,
+            large_buckets=0,
+            dense_buckets=0,
+        )
+        if not len(records):
+            return finish_job(output, "candidates", shard, temporary, dict(stats))
+        order = np.lexsort(
+            (records["doc"], records["key"], records["band"], records["domain"])
+        )
+        records = records[order]
+        same = (
+            (records["domain"][1:] == records["domain"][:-1])
+            & (records["band"][1:] == records["band"][:-1])
+            & (records["key"][1:] == records["key"][:-1])
+        )
+        bounds = np.r_[0, np.flatnonzero(~same) + 1, len(records)]
+        ranks = np.array(plan["ranks"], dtype=np.uint32)
+        shards = plan["shards"]
+        candidate_cap = plan["candidate_cap"]
+        all_docs = records["doc"]
+
+        keep_chunks = []
+        lose_chunks = []
+        buffered_pairs = 0
+
+        with ShardedBinWriter(temporary, shards, PAIR) as writer:
+
+            def flush_pairs():
+                nonlocal buffered_pairs
+                if not buffered_pairs:
+                    return
+                keep_arr = (
+                    keep_chunks[0]
+                    if len(keep_chunks) == 1
+                    else np.concatenate(keep_chunks)
+                )
+                lose_arr = (
+                    lose_chunks[0]
+                    if len(lose_chunks) == 1
+                    else np.concatenate(lose_chunks)
+                )
+                pairs = np.empty(len(lose_arr), dtype=PAIR)
+                pairs["keep"], pairs["lose"] = keep_arr, lose_arr
+                # Split large source files across workers, keeping nearby rows together.
+                parts = (
+                    (lose_arr & MASK32) // 1024 + (lose_arr >> 32) * 0x9E37
+                ) % shards
+                writer.write(pairs, parts)
+                stats["candidate_pairs"] += len(pairs)
+                keep_chunks.clear()
+                lose_chunks.clear()
+                buffered_pairs = 0
+
+            def emit(keep, lose):
+                nonlocal buffered_pairs
+                keep_chunks.append(keep)
+                lose_chunks.append(lose)
+                buffered_pairs += len(lose)
+                if buffered_pairs >= 65536:
+                    flush_pairs()
+
+            lengths = bounds[1:] - bounds[:-1]
+            # Vectorized fast path for all size-2 buckets (avoids Python loop & np.unique).
+            size2_idx = np.flatnonzero(lengths == 2)
+            if len(size2_idx):
+                starts2 = bounds[size2_idx]
+                d0 = all_docs[starts2]
+                d1 = all_docs[starts2 + 1]
+                distinct = d0 != d1
+                if np.any(distinct):
+                    d0 = d0[distinct]
+                    d1 = d1[distinct]
+                    r0 = ranks[d0 >> 32]
+                    r1 = ranks[d1 >> 32]
+                    swap = (r1 < r0) | ((r1 == r0) & (d1 < d0))
+                    emit(np.where(swap, d1, d0), np.where(swap, d0, d1))
+
+            multi_idx = np.flatnonzero(lengths > 2)
+            for idx in multi_idx.tolist():
+                start = int(bounds[idx])
+                end = int(bounds[idx + 1])
+                docs = np.unique(all_docs[start:end])
+                size = len(docs)
+                if size < 2:
+                    continue
+                docs = docs[np.lexsort((docs, ranks[docs >> 32]))]
+                if size <= 32:
+                    a, b = _TRIU_CACHE[size]
+                    emit(docs[a], docs[b])
+                else:
+                    # Large buckets use several ranked anchors; unmatched members remain.
+                    # This bounds quadratic work and never authorizes deletion by itself.
+                    stats["large_buckets"] += 1
+                    stats["dense_buckets"] += size > candidate_cap
+                    for anchor in range(min(8, size - 1)):
+                        for block in range(anchor + 1, size, 262144):
+                            lose = docs[block : block + 262144]
+                            emit(np.full(len(lose), docs[anchor], dtype=U64), lose)
+            flush_pairs()
         return finish_job(output, "candidates", shard, temporary, dict(stats))
-    order = np.lexsort(
-        (records["doc"], records["key"], records["band"], records["domain"])
-    )
-    records = records[order]
-    same = (
-        (records["domain"][1:] == records["domain"][:-1])
-        & (records["band"][1:] == records["band"][:-1])
-        & (records["key"][1:] == records["key"][:-1])
-    )
-    bounds = np.r_[0, np.flatnonzero(~same) + 1, len(records)]
-    ranks = np.array(plan["ranks"], dtype=np.uint32)
-
-    def emit(keep, lose):
-        pairs = np.empty(len(lose), dtype=PAIR)
-        pairs["keep"], pairs["lose"] = keep, lose
-        # Split large source files across workers, keeping nearby rows together.
-        parts = ((lose & MASK32) // 1024 + (lose >> 32) * 0x9E37) % plan["shards"]
-        append_parts(temporary, pairs, parts)
-        stats["candidate_pairs"] += len(pairs)
-
-    for start, end in zip(bounds[:-1], bounds[1:]):
-        if end - start < 2:
-            continue
-        docs = np.unique(records["doc"][start:end])
-        docs = docs[np.lexsort((docs, ranks[docs >> 32]))]
-        size = len(docs)
-        if size <= 32:
-            a, b = np.triu_indices(size, k=1)
-            emit(docs[a], docs[b])
-        else:
-            # Large buckets use several ranked anchors; unmatched members remain.
-            # This bounds quadratic work and never authorizes deletion by itself.
-            stats["large_buckets"] += 1
-            stats["dense_buckets"] += size > plan["candidate_cap"]
-            for anchor in range(min(8, size - 1)):
-                for block in range(anchor + 1, size, 262144):
-                    lose = docs[block : block + 262144]
-                    emit(np.full(len(lose), docs[anchor], dtype=U64), lose)
-    return finish_job(output, "candidates", shard, temporary, dict(stats))
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
 
 
 class _TextBatch:
@@ -456,19 +660,57 @@ class TextReader:
         self.batch_bytes = batch_bytes
         self.signatures = {}
 
-    def signature(self, doc):
-        doc = int(doc)
-        file_id = doc >> 32
-        if file_id not in self.signatures:
+    def _signature_map(self, file_id):
+        values = self.signatures.get(file_id)
+        if values is None:
             path = (
                 job_path(self.plan["output"], "signatures", file_id) / "signatures.bin"
             )
-            self.signatures[file_id] = np.memmap(path, dtype=SIGNATURE, mode="r")
-        values = self.signatures[file_id]
+            values = np.memmap(path, dtype=SIGNATURE, mode="r")
+            self.signatures[file_id] = values
+        return values
+
+    def signature(self, doc):
+        doc = int(doc)
+        file_id = doc >> 32
+        values = self._signature_map(file_id)
         position = int(np.searchsorted(values["doc"], np.uint64(doc)))
         if position >= len(values) or int(values[position]["doc"]) != doc:
             raise RuntimeError(f"Candidate has no committed signature: {doc}")
         return values[position]["signature"]
+
+    def signatures_array(self, docs):
+        """Vectorized signature lookup for a uint64 array of doc IDs."""
+        docs_u64 = np.asarray(docs, dtype=np.uint64)
+        out = np.empty((len(docs_u64), 128), dtype=np.uint32)
+        if not len(docs_u64):
+            return out
+        file_ids = docs_u64 >> np.uint64(32)
+        order = np.argsort(file_ids, kind="stable")
+        sorted_fids = file_ids[order]
+        boundaries = np.r_[
+            0, np.flatnonzero(sorted_fids[1:] != sorted_fids[:-1]) + 1, len(docs_u64)
+        ]
+        for start, end in zip(boundaries[:-1].tolist(), boundaries[1:].tolist()):
+            file_id = int(sorted_fids[start])
+            idx = order[start:end]
+            target = docs_u64[idx]
+            values = self._signature_map(file_id)
+            positions = np.searchsorted(values["doc"], target)
+            if np.any(positions >= len(values)) or np.any(
+                values["doc"][positions] != target
+            ):
+                bad = int(
+                    target[
+                        np.flatnonzero(
+                            (positions >= len(values))
+                            | (values["doc"][np.minimum(positions, len(values) - 1)] != target)
+                        )[0]
+                    ]
+                )
+                raise RuntimeError(f"Candidate has no committed signature: {bad}")
+            out[idx] = values["signature"][positions]
+        return out
 
     def _location(self, doc):
         file_id, row = doc >> 32, doc & MASK32
@@ -483,8 +725,14 @@ class TextReader:
                     ]
                 ),
             ]
-            self.parquets[file_id] = parquet, offsets
-        parquet, offsets = self.parquets[file_id]
+            columns = columns_for(parquet)
+            self.parquets[file_id] = (
+                parquet,
+                offsets,
+                columns,
+                is_single_text_column(columns),
+            )
+        parquet, offsets, _, _ = self.parquets[file_id]
         if row >= offsets[-1]:
             raise RuntimeError(f"Candidate row outside input: {doc}")
         group = int(np.searchsorted(offsets, row, side="right") - 1)
@@ -515,21 +763,28 @@ class TextReader:
                     file_id, group, row = self._location(doc)
                     groups[file_id, group].append((doc, row))
             for (file_id, group), entries in sorted(groups.items()):
-                parquet, _ = self.parquets[file_id]
+                parquet, _, columns, single_text = self.parquets[file_id]
                 table = parquet.read_row_group(
-                    group, columns=columns_for(parquet), use_threads=False
+                    group, columns=columns, use_threads=False
                 )
                 is_code = self.plan["files"][file_id]["category"].startswith("code")
+                col0 = table.column(0) if single_text else None
                 for start in range(0, len(entries), 64):
                     selected = entries[start : start + 64]
-                    raw = table.take(
-                        pa.array([row for _, row in selected], type=pa.int64())
-                    ).to_pylist()
-                    for (doc, _), record in zip(selected, raw):
-                        text = normalize(extract(record), is_code)
-                        batch.add(doc, text)
-                        self._remember(doc, text)
-                del table, raw, record, text
+                    indices = pa.array([row for _, row in selected], type=pa.int64())
+                    if single_text:
+                        raw_values = col0.take(indices).to_pylist()
+                        for (doc, _), raw_val in zip(selected, raw_values):
+                            text = normalize(extract_single_text(raw_val), is_code)
+                            batch.add(doc, text)
+                            self._remember(doc, text)
+                    else:
+                        raw = table.take(indices).to_pylist()
+                        for (doc, _), record in zip(selected, raw):
+                            text = normalize(extract(record), is_code)
+                            batch.add(doc, text)
+                            self._remember(doc, text)
+                del table, col0
             yield batch
         finally:
             batch.close()
@@ -539,7 +794,7 @@ class TextReader:
             return batch.text(doc)
 
     def close(self):
-        for parquet, _ in self.parquets.values():
+        for parquet, _, _, _ in self.parquets.values():
             parquet.close()
         for values in self.signatures.values():
             values._mmap.close()
@@ -555,15 +810,23 @@ class TextReader:
         self.close()
 
 
-def sample_add(heaps, category, record):
-    key = int.from_bytes(
+_ORIG_SIGNATURE = TextReader.signature
+
+
+def _sample_key(lose, keep):
+    return int.from_bytes(
         hashlib.blake2b(
-            struct.pack("<QQ", record["lose"], record["keep"]),
+            struct.pack("<QQ", lose, keep),
             digest_size=8,
-            person=b"dedup-audit-v4",
+            person=_AUDIT_PERSON,
         ).digest(),
         "little",
     )
+
+
+def sample_add(heaps, category, record, *, key=None):
+    if key is None:
+        key = _sample_key(record["lose"], record["keep"])
     record["sample_key"] = key
     entry = (-key, record["lose"], record["keep"], record)
     heap = heaps[category]
@@ -573,56 +836,123 @@ def sample_add(heaps, category, record):
         heapq.heapreplace(heap, entry)
 
 
+def _lru_put(cache, key, value, limit=_VERIFY_CACHE_MAX_ITEMS):
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
 def verify_candidates(plan, pairs, reader, stats, heaps, batch_size=512):
-    """Fetch each needed row group once per bounded batch; preserve pair order."""
+    """Fetch each needed row group once per bounded batch; preserve pair order.
+
+    Pairs rejected by MinHash agreement do not trigger row-group reads during
+    the main loop; only the <=100 surviving audit samples per category have
+    their excerpts populated in a single deferred batch at the end.
+    """
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
-    for start in range(0, len(pairs), batch_size):
-        prepared, needed = [], set()
-        for pair in pairs[start : start + batch_size]:
-            lose, keep = int(pair["lose"]), int(pair["keep"])
-            file_id, kept_file = lose >> 32, keep >> 32
-            category = plan["files"][file_id]["category"]
-            if near_group(category) != near_group(plan["files"][kept_file]["category"]):
-                raise RuntimeError("Candidate crossed domain/language boundary")
-            if (plan["ranks"][kept_file], keep & MASK32) >= (
-                plan["ranks"][file_id],
-                lose & MASK32,
-            ):
-                raise RuntimeError("Candidate crossed representative priority order")
-            agreement = (
-                int(np.count_nonzero(reader.signature(lose) == reader.signature(keep)))
-                / 128
-            )
-            sample_key = int.from_bytes(
-                hashlib.blake2b(
-                    struct.pack("<QQ", lose, keep),
-                    digest_size=8,
-                    person=b"dedup-audit-v4",
-                ).digest(),
-                "little",
-            )
-            prepared.append((lose, keep, category, agreement, sample_key))
-            # The audit cutoff can only decrease. Include every pair that could
-            # still enter the sample, without changing online sample selection.
-            if (
-                agreement >= 0.5
-                or len(heaps[category]) < 100
-                or -sample_key > heaps[category][0][0]
-            ):
-                needed.update((lose, keep))
+    if not len(pairs):
+        return
+
+    ranks = plan["ranks"]
+    files = plan["files"]
+    use_vec_sig = (
+        type(reader).signature is _ORIG_SIGNATURE
+        and "signature" not in reader.__dict__
+    )
+
+    # Bounded doc-ID-keyed caches avoid hashing huge strings and re-lexing anchors.
+    feature_cache = OrderedDict()
+    code_cache = OrderedDict()
+    math_cache = OrderedDict()
+
+    def get_features(doc, text, category):
+        key = (doc, category)
+        cached = feature_cache.get(key)
+        if cached is not None:
+            feature_cache.move_to_end(key)
+            return cached
+        feats = content_features(text, category)
+        _lru_put(feature_cache, key, feats)
+        return feats
+
+    def get_code_tokens(doc, text, category):
+        key = (doc, category)
+        if key in code_cache:
+            code_cache.move_to_end(key)
+            return code_cache[key]
+        tokens = uncached_code_tokens(text, category)
+        _lru_put(code_cache, key, tokens, limit=512)
+        return tokens
+
+    def get_math_key(doc, text):
+        cached = math_cache.get(doc)
+        if cached is not None:
+            math_cache.move_to_end(doc)
+            return cached
+        mk = math_key(text)
+        _lru_put(math_cache, doc, mk, limit=1024)
+        return mk
+
+    def process_passing(passing, extra_audit_records=None):
+        if not passing and not extra_audit_records:
+            return
+        needed = set()
+        keep_counts = Counter()
+        for lose, keep, _, _, _ in passing:
+            needed.add(lose)
+            needed.add(keep)
+            keep_counts[keep] += 1
+        if extra_audit_records:
+            for record in extra_audit_records:
+                needed.add(record["lose"])
+                needed.add(record["keep"])
         with reader.text_batch(needed) as texts:
-            for lose, keep, category, agreement, sample_key in prepared:
-                if agreement < 0.5:
-                    matched, score, reason = False, 0.0, "minhash_prefilter"
-                    left = right = ""
+            if extra_audit_records:
+                for record in extra_audit_records:
+                    record["source_excerpt"] = texts.text(record["lose"])[:400]
+                    record["kept_excerpt"] = texts.text(record["keep"])[:400]
+            for lose, keep, category, agreement, skey in passing:
+                left, right = texts.text(lose), texts.text(keep)
+                if not left or not right:
+                    matched, score, reason = False, 0.0, "empty"
                 else:
-                    left, right = texts.text(lose), texts.text(keep)
-                    matched, score, reason = verify_pair(left, right, category)
+                    minimum_ratio = 0.8 if category.startswith("web") else 0.9
+                    ll, lr = len(left), len(right)
+                    if (
+                        (ll if ll < lr else lr) / (lr if ll < lr else ll)
+                    ) < minimum_ratio:
+                        matched, score, reason = False, 0.0, "length"
+                    else:
+                        lf = get_features(lose, left, category)
+                        rf = get_features(keep, right, category)
+                        extra = {}
+                        if category.startswith("code") and (
+                            keep_counts[keep] >= 2 or (keep, category) in code_cache
+                        ):
+                            extra["right_code_tokens"] = (
+                                lambda k=keep, r=right, c=category: get_code_tokens(
+                                    k, r, c
+                                )
+                            )
+                        elif category.startswith("math") and (
+                            keep_counts[keep] >= 2 or keep in math_cache
+                        ):
+                            extra["right_math_key"] = (
+                                lambda k=keep, r=right: get_math_key(k, r)
+                            )
+                        matched, score, reason = verify_pair(
+                            left,
+                            right,
+                            category,
+                            left_features=lf,
+                            right_features=rf,
+                            **extra,
+                        )
                 stats[reason] += 1
-                if len(heaps[category]) < 100 or -sample_key > heaps[category][0][0]:
-                    if reason == "minhash_prefilter":
-                        left, right = texts.text(lose), texts.text(keep)
+                heap = heaps[category]
+                if len(heap) < 100 or -skey > heap[0][0]:
                     sample_add(
                         heaps,
                         category,
@@ -636,9 +966,108 @@ def verify_candidates(plan, pairs, reader, stats, heaps, batch_size=512):
                             "source_excerpt": left[:400],
                             "kept_excerpt": right[:400],
                         },
+                        key=skey,
                     )
                 if matched:
                     yield lose, keep, score
+
+    # Pass 1 (memory-only): evaluate signatures & simulate exact Top-100 audit cutoffs
+    # so evicted prefilter pairs never decode Parquet and surviving audit reads coalesce.
+    all_passing = []
+    # Track exact Top-100 keys across ALL pairs (both <0.5 and >=0.5) per category.
+    sim_heaps = defaultdict(list)
+    for cat, heap in heaps.items():
+        sim_heaps[cat] = [(entry[0], entry[1], entry[2]) for entry in heap]
+        heapq.heapify(sim_heaps[cat])
+    scan_chunk = max(batch_size, 4096)
+    for start in range(0, len(pairs), scan_chunk):
+        chunk = pairs[start : start + scan_chunk]
+        if use_vec_sig:
+            sig_lose = reader.signatures_array(chunk["lose"])
+            sig_keep = reader.signatures_array(chunk["keep"])
+            agreements = (
+                np.count_nonzero(sig_lose == sig_keep, axis=1) / 128.0
+            ).tolist()
+        else:
+            agreements = None
+
+        lose_list = chunk["lose"].tolist()
+        keep_list = chunk["keep"].tolist()
+        for idx, (lose, keep) in enumerate(zip(lose_list, keep_list)):
+            file_id, kept_file = lose >> 32, keep >> 32
+            category = files[file_id]["category"]
+            if near_group(category) != near_group(files[kept_file]["category"]):
+                raise RuntimeError("Candidate crossed domain/language boundary")
+            if (ranks[kept_file], keep & MASK32) >= (ranks[file_id], lose & MASK32):
+                raise RuntimeError("Candidate crossed representative priority order")
+            if agreements is not None:
+                agreement = agreements[idx]
+            else:
+                agreement = (
+                    int(
+                        np.count_nonzero(
+                            reader.signature(lose) == reader.signature(keep)
+                        )
+                    )
+                    / 128
+                )
+            skey = _sample_key(lose, keep)
+            sim_entry = (-skey, lose, keep)
+            sim_heap = sim_heaps[category]
+            admitted = len(sim_heap) < 100 or sim_entry > sim_heap[0]
+            if admitted:
+                if len(sim_heap) < 100:
+                    heapq.heappush(sim_heap, sim_entry)
+                else:
+                    heapq.heapreplace(sim_heap, sim_entry)
+            if agreement < 0.5:
+                stats["minhash_prefilter"] += 1
+                if admitted:
+                    sample_add(
+                        heaps,
+                        category,
+                        {
+                            "lose": lose,
+                            "keep": keep,
+                            "score": 0.0,
+                            "estimated_jaccard": agreement,
+                            "reason": "minhash_prefilter",
+                            "matched": False,
+                            "source_excerpt": None,
+                            "kept_excerpt": None,
+                        },
+                        key=skey,
+                    )
+                continue
+            all_passing.append((lose, keep, category, agreement, skey))
+
+    # Keep only prefilter audit records that survive the full shard's Top-100 cutoff.
+    final_keys_by_cat = {
+        cat: {(entry[1], entry[2]) for entry in heap}
+        for cat, heap in sim_heaps.items()
+    }
+    surviving_audit = []
+    for cat, heap in heaps.items():
+        keep_set = final_keys_by_cat.get(cat, set())
+        for entry in heap:
+            record = entry[3]
+            if (
+                record["source_excerpt"] is None
+                and (record["lose"], record["keep"]) in keep_set
+            ):
+                surviving_audit.append(record)
+
+    if not all_passing:
+        if surviving_audit:
+            yield from process_passing([], surviving_audit)
+        return
+
+    for start in range(0, len(all_passing), batch_size):
+        batch = all_passing[start : start + batch_size]
+        # Piggyback all surviving prefilter audit records into the single/first batch
+        # so any shared row groups are decoded at most once.
+        piggyback = surviving_audit if start == 0 else None
+        yield from process_passing(batch, piggyback)
 
 
 def verify_shard(task):
@@ -653,31 +1082,44 @@ def verify_shard(task):
     pairs = np.unique(np.concatenate(arrays))
     del arrays
     temporary = begin_job(output, "verify", shard)
-    (temporary / "edges").mkdir()
-    stats = Counter(candidates=len(pairs), verified=0)
-    heaps = defaultdict(list)
-    buffers = defaultdict(list)
+    try:
+        (temporary / "edges").mkdir()
+        stats = Counter(candidates=len(pairs), verified=0)
+        heaps = defaultdict(list)
+        buffers = defaultdict(list)
 
-    def flush(file_id):
-        values = np.array(buffers[file_id], dtype=EDGE)
-        with (temporary / "edges" / f"{file_id:04d}.bin").open("ab") as stream:
-            values.tofile(stream)
-        buffers[file_id].clear()
+        def flush(file_id):
+            values = np.array(buffers[file_id], dtype=EDGE)
+            with (temporary / "edges" / f"{file_id:04d}.bin").open("ab") as stream:
+                values.tofile(stream)
+            buffers[file_id].clear()
 
-    with TextReader({**plan, "output": output}) as reader:
-        for lose, keep, score in verify_candidates(plan, pairs, reader, stats, heaps):
-            file_id = lose >> 32
-            buffers[file_id].append((lose, keep, score))
-            if len(buffers[file_id]) >= 8192:
+        with TextReader(
+            {**plan, "output": output},
+            cache_bytes=256 * 1024**2,
+            batch_bytes=128 * 1024**2,
+        ) as reader:
+            for lose, keep, score in verify_candidates(
+                plan, pairs, reader, stats, heaps, batch_size=2048
+            ):
+                file_id = lose >> 32
+                buffers[file_id].append((lose, keep, score))
+                if len(buffers[file_id]) >= 8192:
+                    flush(file_id)
+        for file_id, buffer in buffers.items():
+            if buffer:
                 flush(file_id)
-    for file_id, buffer in buffers.items():
-        if buffer:
-            flush(file_id)
-    atomic_json(
-        temporary / "samples.json",
-        {category: [entry[3] for entry in heap] for category, heap in heaps.items()},
-    )
-    return finish_job(output, "verify", shard, temporary, dict(stats))
+        atomic_json(
+            temporary / "samples.json",
+            {
+                category: [entry[3] for entry in heap]
+                for category, heap in heaps.items()
+            },
+        )
+        return finish_job(output, "verify", shard, temporary, dict(stats))
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
 
 
 def resolve_edges(keep_flags, offsets, edges, ranks):
@@ -724,8 +1166,10 @@ def export_final(output):
         0, np.cumsum([item["rows"] for item in plan["files"]], dtype=np.uint64)
     ]
     flags = np.zeros(int(offsets[-1]), dtype=bool)
+    exact_rows = {}
     for file_id in plan["selected"]:
         rows = read_array(job_path(output, "exact_keep", file_id) / "rows.u64", U64)
+        exact_rows[file_id] = rows
         flags[(offsets[file_id] + rows).astype(np.int64)] = True
     outputs, removed_arrays = {}, []
     final_samples = defaultdict(list)
@@ -760,7 +1204,7 @@ def export_final(output):
                     "reason": "near_removed",
                 },
             )
-        rows = read_array(job_path(output, "exact_keep", file_id) / "rows.u64", U64)
+        rows = exact_rows.pop(file_id)
         rows = rows[flags[(offsets[file_id] + rows).astype(np.int64)]]
         target = keep_dir / f"{file_id:04d}.u64"
         write_array(target, rows)
@@ -864,7 +1308,7 @@ class StageStop(Exception):
     pass
 
 
-def stage_jobs(output, stage, function, jobs, workers, budget):
+def stage_jobs(output, stage, function, jobs, workers, budget, pool=None):
     started = time.perf_counter()
     pending_jobs = [(output, job) for job in jobs if not completed(output, stage, job)]
     total, done = len(jobs), len(jobs) - len(pending_jobs)
@@ -872,15 +1316,21 @@ def stage_jobs(output, stage, function, jobs, workers, budget):
         print(f"stage={stage} completed={done}/{total} resume=skip", flush=True)
         return
     tasks = iter(pending_jobs)
-    pool = (
-        ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"))
-        if workers > 1
-        else None
-    )
+    owned_pool = False
+    if pool is None and workers > 1 and len(pending_jobs) > 1:
+        pool = ProcessPoolExecutor(
+            max_workers=min(workers, len(pending_jobs)), mp_context=get_context("spawn")
+        )
+        owned_pool = True
     try:
         futures = {}
         if pool is not None:
-            for _ in range(workers * 2):
+            max_inflight = (
+                min(workers * 2, budget["limit"] - budget["done"])
+                if budget["limit"]
+                else workers * 2
+            )
+            for _ in range(max(1, max_inflight)):
                 task = next(tasks, None)
                 if task is None:
                     break
@@ -890,27 +1340,32 @@ def stage_jobs(output, stage, function, jobs, workers, budget):
                 task = next(tasks, None)
                 if task is None:
                     break
-                result = function(task)
+                completed_batch = [(task, function(task))]
             else:
                 ready, _ = wait(futures, return_when=FIRST_COMPLETED)
-                future = next(iter(ready))
-                task = futures.pop(future)
-                result = future.result()
-                following = next(tasks, None)
-                if following is not None:
-                    futures[pool.submit(function, following)] = following
-            done += 1
-            budget["done"] += 1
-            print(
-                f"stage={stage} task={task[1]} completed={done}/{total} stats={json.dumps(result)}",
-                flush=True,
-            )
-            if done % 10 == 0 or done == total:
-                atomic_json(Path(output) / "status.json", summary(output, stage))
-            if budget["limit"] and budget["done"] >= budget["limit"]:
-                raise StageStop(stage)
+                completed_batch = []
+                for future in ready:
+                    task = futures.pop(future)
+                    completed_batch.append((task, future.result()))
+            for task, result in completed_batch:
+                done += 1
+                budget["done"] += 1
+                print(
+                    f"stage={stage} task={task[1]} completed={done}/{total} stats={json.dumps(result)}",
+                    flush=True,
+                )
+                if done % 10 == 0 or done == total:
+                    atomic_json(Path(output) / "status.json", summary(output, stage))
+                if budget["limit"] and budget["done"] >= budget["limit"]:
+                    for pending in futures:
+                        pending.cancel()
+                    raise StageStop(stage)
+                if pool is not None:
+                    following = next(tasks, None)
+                    if following is not None:
+                        futures[pool.submit(function, following)] = following
     finally:
-        if pool is not None:
+        if owned_pool and pool is not None:
             pool.shutdown(cancel_futures=True)
         timings_path = Path(output) / "stage_timings.json"
         timings = json.loads(timings_path.read_text()) if timings_path.exists() else {}
@@ -1066,9 +1521,20 @@ def run(args):
         }
         workers = args.workers
         atomic_json(root / "status.json", summary(output, "prepare"))
+        shared_pool = (
+            ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"))
+            if workers > 1
+            else None
+        )
         try:
             stage_jobs(
-                output, "prepare", prepare_file, plan["selected"], workers, budget
+                output,
+                "prepare",
+                prepare_file,
+                plan["selected"],
+                workers,
+                budget,
+                pool=shared_pool,
             )
             stage_jobs(
                 output,
@@ -1077,6 +1543,7 @@ def run(args):
                 list(range(plan["shards"])),
                 workers,
                 budget,
+                pool=shared_pool,
             )
             stage_jobs(
                 output,
@@ -1085,12 +1552,25 @@ def run(args):
                 plan["selected"],
                 workers,
                 budget,
+                pool=shared_pool,
             )
             stage_jobs(
-                output, "signatures", signature_file, plan["selected"], workers, budget
+                output,
+                "signatures",
+                signature_file,
+                plan["selected"],
+                workers,
+                budget,
+                pool=shared_pool,
             )
             stage_jobs(
-                output, "buckets", bucket_file, plan["selected"], workers, budget
+                output,
+                "buckets",
+                bucket_file,
+                plan["selected"],
+                workers,
+                budget,
+                pool=shared_pool,
             )
             stage_jobs(
                 output,
@@ -1099,6 +1579,7 @@ def run(args):
                 list(range(plan["shards"])),
                 workers,
                 budget,
+                pool=shared_pool,
             )
             stage_jobs(
                 output,
@@ -1107,6 +1588,7 @@ def run(args):
                 list(range(plan["shards"])),
                 workers,
                 budget,
+                pool=shared_pool,
             )
             started = time.perf_counter()
             export_final(output)
@@ -1124,6 +1606,9 @@ def run(args):
             result = summary(output, str(exc))
             atomic_json(root / "status.json", result)
             return result
+        finally:
+            if shared_pool is not None:
+                shared_pool.shutdown(cancel_futures=True)
 
 
 def main():
