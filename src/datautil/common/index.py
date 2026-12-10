@@ -5,11 +5,13 @@ from pathlib import Path
 
 
 class DiskIndex:
-    def __init__(self, directory: str) -> None:
+    def __init__(self, directory: str, *, cache_kib: int = 32768) -> None:
         self.conn = sqlite3.connect(str(Path(directory) / "index.sqlite3"))
         self.conn.execute("PRAGMA journal_mode=OFF")
         self.conn.execute("PRAGMA synchronous=OFF")
-        self.conn.execute("PRAGMA cache_size=-2048")
+        self.conn.execute("PRAGMA temp_store=MEMORY")
+        self.conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+        self.conn.execute(f"PRAGMA cache_size=-{cache_kib}")
         self.conn.execute(
             "CREATE TABLE seen (id TEXT PRIMARY KEY, first_location TEXT)"
         )

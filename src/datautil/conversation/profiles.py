@@ -6,7 +6,6 @@ SQL, JSONPath, templates, or arbitrary expressions from YAML.
 
 from __future__ import annotations
 
-import copy
 import re
 from pathlib import Path
 from typing import Any
@@ -14,64 +13,20 @@ from typing import Any
 import yaml
 
 from datautil.common.errors import DataError
+from datautil.common.paths import (
+    build_path_tree,
+    check_no_overlap,
+    get_parts,
+    omit_tree,
+    set_parts,
+    split_path,
+    unmapped_top_keys,
+)
 from datautil.conversation.formats import _id
 from datautil.conversation.model import Conversation, DatasetRecord, Message, ToolCall
 
 _NAME = re.compile(r"^[a-z][a-z0-9-]*$")
-_SEGMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _CANONICAL_ROLES = {"system", "developer", "user", "assistant", "tool"}
-
-
-def _parts(path: str) -> tuple[str, ...]:
-    if (
-        not isinstance(path, str)
-        or not path
-        or any(not _SEGMENT.fullmatch(part) for part in path.split("."))
-    ):
-        raise DataError("invalid_profile", f"Invalid field path {path!r}")
-    return tuple(path.split("."))
-
-
-def _get(value: dict[str, Any], path: str, default: Any = None) -> Any:
-    current: Any = value
-    for part in _parts(path):
-        if not isinstance(current, dict) or part not in current:
-            return default
-        current = current[part]
-    return current
-
-
-def _set(value: dict[str, Any], path: str, content: Any) -> None:
-    current = value
-    parts = _parts(path)
-    for part in parts[:-1]:
-        child = current.setdefault(part, {})
-        if not isinstance(child, dict):
-            raise DataError(
-                "invalid_profile", f"Output path {path!r} conflicts with existing data"
-            )
-        current = child
-    if parts[-1] in current and current[parts[-1]] != content:
-        raise DataError(
-            "metadata_conflict",
-            f"Output path {path!r} conflicts with existing metadata",
-        )
-    current[parts[-1]] = content
-
-
-def _remove(value: dict[str, Any], path: str) -> None:
-    current = value
-    stack: list[tuple[dict[str, Any], str]] = []
-    for part in _parts(path):
-        if not isinstance(current, dict) or part not in current:
-            return
-        stack.append((current, part))
-        current = current[part]
-    parent, key = stack.pop()
-    del parent[key]
-    while stack and not parent:
-        parent, key = stack.pop()
-        del parent[key]
 
 
 class YamlFormatAdapter:
@@ -150,18 +105,21 @@ class YamlFormatAdapter:
             raise DataError(
                 "invalid_profile", f"Unknown fields: {sorted(unknown)}", path
             )
-        for field_path in self.fields.values():
-            _parts(field_path)
-        root_fields = [
-            self.fields[key]
+        self._parts: dict[str, tuple[str, ...]] = {
+            key: split_path(field_path, "invalid_profile", path)
+            for key, field_path in self.fields.items()
+        }
+        root_field_keys = [
+            key
             for key in ("id", "messages", "prompt", "completion", "system")
             if key in self.fields
         ]
         if self.layout == "pair" and "thinking" in self.fields:
-            root_fields.append(self.fields["thinking"])
-        message_fields = (
+            root_field_keys.append("thinking")
+        root_fields = [self.fields[key] for key in root_field_keys]
+        message_field_keys = (
             [
-                self.fields[key]
+                key
                 for key in (
                     "role",
                     "content",
@@ -175,19 +133,9 @@ class YamlFormatAdapter:
             if self.layout == "messages"
             else []
         )
+        message_fields = [self.fields[key] for key in message_field_keys]
         for paths in (root_fields, message_fields):
-            for index, left in enumerate(paths):
-                for right in paths[index + 1 :]:
-                    if (
-                        left == right
-                        or left.startswith(right + ".")
-                        or right.startswith(left + ".")
-                    ):
-                        raise DataError(
-                            "invalid_profile",
-                            f"Overlapping field paths: {left!r} and {right!r}",
-                            path,
-                        )
+            check_no_overlap(paths, "invalid_profile", "Overlapping field paths", path)
         role_map = config.get("role_map", {})
         if self.layout == "pair" and role_map:
             raise DataError(
@@ -217,42 +165,42 @@ class YamlFormatAdapter:
             raise DataError(
                 "invalid_profile", "ignore_message_fields must be a list of paths", path
             )
-        for item in ignored:
-            _parts(item)
+        ignored_parts = [split_path(item, "invalid_profile", path) for item in ignored]
         self.ignored_message_fields = ignored
+        self._root_omit_tree = build_path_tree(
+            self._parts[key] for key in root_field_keys
+        )
+        self._msg_mapped_tree = build_path_tree(
+            [self._parts[key] for key in message_field_keys] + ignored_parts
+        )
 
     def matches(self, raw: Any) -> bool:
         if not isinstance(raw, dict):
             return False
         if self.layout == "pair":
-            return all(
-                isinstance(_get(raw, self.fields[key]), str)
-                for key in ("prompt", "completion")
-            )
-        messages = _get(raw, self.fields["messages"])
+            return isinstance(
+                get_parts(raw, self._parts["prompt"]), str
+            ) and isinstance(get_parts(raw, self._parts["completion"]), str)
+        messages = get_parts(raw, self._parts["messages"])
         return (
             isinstance(messages, list)
             and bool(messages)
             and isinstance(messages[0], dict)
-            and isinstance(_get(messages[0], self.fields["role"]), str)
+            and isinstance(get_parts(messages[0], self._parts["role"]), str)
         )
 
     def parse(self, raw: Any, location: str) -> DatasetRecord:
         if not isinstance(raw, dict):
             raise DataError("invalid_structure", "Expected a JSON object", location)
-        ident = _get(raw, self.fields["id"]) if "id" in self.fields else None
+        parts = self._parts
+        ident = get_parts(raw, parts["id"]) if "id" in parts else None
         record_id = str(ident) if ident is not None else _id(raw, location)
-        extra = copy.deepcopy(raw)
         if self.layout == "pair":
-            prompt = _get(raw, self.fields["prompt"])
-            completion = _get(raw, self.fields["completion"])
-            system = (
-                _get(raw, self.fields["system"]) if "system" in self.fields else None
-            )
+            prompt = get_parts(raw, parts["prompt"])
+            completion = get_parts(raw, parts["completion"])
+            system = get_parts(raw, parts["system"]) if "system" in parts else None
             thinking = (
-                _get(raw, self.fields["thinking"])
-                if "thinking" in self.fields
-                else None
+                get_parts(raw, parts["thinking"]) if "thinking" in parts else None
             )
             if (
                 not isinstance(prompt, str)
@@ -268,13 +216,21 @@ class YamlFormatAdapter:
                 Message("assistant", completion, thinking=thinking),
             ]
         else:
-            source_messages = _get(raw, self.fields["messages"])
+            source_messages = get_parts(raw, parts["messages"])
             if not isinstance(source_messages, list):
                 raise DataError(
                     "invalid_structure",
                     "Configured messages path must contain an array",
                     location,
                 )
+            role_parts = parts["role"]
+            content_parts = parts["content"]
+            tool_calls_parts = parts.get("tool_calls")
+            tool_call_id_parts = parts.get("tool_call_id")
+            name_parts = parts.get("name")
+            thinking_parts = parts.get("thinking")
+            role_map = self.role_map
+            msg_tree = self._msg_mapped_tree
             messages = []
             for index, source in enumerate(source_messages):
                 if not isinstance(source, dict):
@@ -283,9 +239,9 @@ class YamlFormatAdapter:
                         f"messages[{index}] must be an object",
                         location,
                     )
-                role_value = _get(source, self.fields["role"])
-                content = _get(source, self.fields["content"])
-                role = self.role_map.get(role_value, role_value)
+                role_value = get_parts(source, role_parts)
+                content = get_parts(source, content_parts)
+                role = role_map.get(role_value, role_value)
                 if role not in _CANONICAL_ROLES or not isinstance(content, str):
                     raise DataError(
                         "invalid_message",
@@ -293,8 +249,8 @@ class YamlFormatAdapter:
                         location,
                     )
                 calls = (
-                    _get(source, self.fields["tool_calls"], [])
-                    if "tool_calls" in self.fields
+                    get_parts(source, tool_calls_parts, [])
+                    if tool_calls_parts is not None
                     else []
                 )
                 if not isinstance(calls, list):
@@ -323,16 +279,14 @@ class YamlFormatAdapter:
                         ToolCall(call["id"], function["name"], function["arguments"])
                     )
                 call_id = (
-                    _get(source, self.fields["tool_call_id"])
-                    if "tool_call_id" in self.fields
+                    get_parts(source, tool_call_id_parts)
+                    if tool_call_id_parts is not None
                     else None
                 )
-                name = (
-                    _get(source, self.fields["name"]) if "name" in self.fields else None
-                )
+                name = get_parts(source, name_parts) if name_parts is not None else None
                 thinking = (
-                    _get(source, self.fields["thinking"])
-                    if "thinking" in self.fields
+                    get_parts(source, thinking_parts)
+                    if thinking_parts is not None
                     else None
                 )
                 if call_id is not None and not isinstance(call_id, str):
@@ -347,43 +301,35 @@ class YamlFormatAdapter:
                         f"messages[{index}] thinking must be text",
                         location,
                     )
-                remaining = copy.deepcopy(source)
-                for field in (
-                    "role",
-                    "content",
-                    "tool_calls",
-                    "tool_call_id",
-                    "name",
-                    "thinking",
-                ):
-                    if field in self.fields:
-                        _remove(remaining, self.fields[field])
-                for field in self.ignored_message_fields:
-                    _remove(remaining, field)
+                remaining = unmapped_top_keys(source, msg_tree)
                 if remaining:
                     raise DataError(
                         "unmapped_message_fields",
-                        f"messages[{index}] has unmapped fields: {sorted(remaining)}",
+                        f"messages[{index}] has unmapped fields: {remaining}",
                         location,
                     )
                 messages.append(
                     Message(role, content, tuple(parsed_calls), call_id, name, thinking)
                 )
-        for field in ("id", "messages", "prompt", "completion", "system", "thinking"):
-            if field in self.fields:
-                _remove(extra, self.fields[field])
+        extra = omit_tree(raw, self._root_omit_tree, prune_empty=True)
         return DatasetRecord(record_id, Conversation(tuple(messages)), location, extra)
 
     def serialize(self, record: DatasetRecord) -> dict[str, Any]:
-        output = copy.deepcopy(
-            {
-                key: value
-                for key, value in record.metadata.items()
-                if not key.startswith("_alpaca_")
-            }
-        )
-        if "id" in self.fields:
-            _set(output, self.fields["id"], record.record_id)
+        output = {
+            key: value
+            for key, value in record.metadata.items()
+            if not key.startswith("_alpaca_")
+        }
+        parts = self._parts
+        fields = self.fields
+        if "id" in parts:
+            set_parts(
+                output,
+                parts["id"],
+                record.record_id,
+                path=fields["id"],
+                copy_on_write=True,
+            )
         messages = record.conversation.messages
         if self.layout == "pair":
             system = None
@@ -408,40 +354,69 @@ class YamlFormatAdapter:
                     record.source_location,
                 )
             if system is not None:
-                if "system" not in self.fields:
+                if "system" not in parts:
                     raise DataError(
                         "lossy_conversion",
                         "Profile has no system field",
                         record.source_location,
                     )
-                _set(output, self.fields["system"], system)
-            _set(output, self.fields["prompt"], messages[0].content)
-            _set(output, self.fields["completion"], messages[1].content)
+                set_parts(
+                    output,
+                    parts["system"],
+                    system,
+                    path=fields["system"],
+                    copy_on_write=True,
+                )
+            set_parts(
+                output,
+                parts["prompt"],
+                messages[0].content,
+                path=fields["prompt"],
+                copy_on_write=True,
+            )
+            set_parts(
+                output,
+                parts["completion"],
+                messages[1].content,
+                path=fields["completion"],
+                copy_on_write=True,
+            )
             if messages[1].thinking is not None:
-                if "thinking" not in self.fields:
+                if "thinking" not in parts:
                     raise DataError(
                         "lossy_conversion",
                         "Profile has no thinking field",
                         record.source_location,
                     )
-                _set(output, self.fields["thinking"], messages[1].thinking)
+                set_parts(
+                    output,
+                    parts["thinking"],
+                    messages[1].thinking,
+                    path=fields["thinking"],
+                    copy_on_write=True,
+                )
         else:
+            role_parts = parts["role"]
+            content_parts = parts["content"]
+            role_path = fields["role"]
+            content_path = fields["content"]
+            inverse_roles = self.inverse_roles
             encoded = []
             for message in messages:
                 item: dict[str, Any] = {}
-                role = self.inverse_roles.get(message.role, message.role)
-                _set(item, self.fields["role"], role)
-                _set(item, self.fields["content"], message.content)
+                role = inverse_roles.get(message.role, message.role)
+                set_parts(item, role_parts, role, path=role_path)
+                set_parts(item, content_parts, message.content, path=content_path)
                 if message.tool_calls:
-                    if "tool_calls" not in self.fields:
+                    if "tool_calls" not in parts:
                         raise DataError(
                             "lossy_conversion",
                             "Profile has no tool_calls field",
                             record.source_location,
                         )
-                    _set(
+                    set_parts(
                         item,
-                        self.fields["tool_calls"],
+                        parts["tool_calls"],
                         [
                             {
                                 "id": call.id,
@@ -453,33 +428,50 @@ class YamlFormatAdapter:
                             }
                             for call in message.tool_calls
                         ],
+                        path=fields["tool_calls"],
                     )
                 if message.tool_call_id:
-                    if "tool_call_id" not in self.fields:
+                    if "tool_call_id" not in parts:
                         raise DataError(
                             "lossy_conversion",
                             "Profile has no tool_call_id field",
                             record.source_location,
                         )
-                    _set(item, self.fields["tool_call_id"], message.tool_call_id)
+                    set_parts(
+                        item,
+                        parts["tool_call_id"],
+                        message.tool_call_id,
+                        path=fields["tool_call_id"],
+                    )
                 if message.name:
-                    if "name" not in self.fields:
+                    if "name" not in parts:
                         raise DataError(
                             "lossy_conversion",
                             "Profile has no name field",
                             record.source_location,
                         )
-                    _set(item, self.fields["name"], message.name)
+                    set_parts(item, parts["name"], message.name, path=fields["name"])
                 if message.thinking is not None:
-                    if "thinking" not in self.fields:
+                    if "thinking" not in parts:
                         raise DataError(
                             "lossy_conversion",
                             "Profile has no thinking field",
                             record.source_location,
                         )
-                    _set(item, self.fields["thinking"], message.thinking)
+                    set_parts(
+                        item,
+                        parts["thinking"],
+                        message.thinking,
+                        path=fields["thinking"],
+                    )
                 encoded.append(item)
-            _set(output, self.fields["messages"], encoded)
+            set_parts(
+                output,
+                parts["messages"],
+                encoded,
+                path=fields["messages"],
+                copy_on_write=True,
+            )
         return output
 
 

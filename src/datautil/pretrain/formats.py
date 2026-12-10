@@ -1,32 +1,20 @@
 """Document record mappings without file storage dependencies."""
 
-import copy
 import hashlib
 import json
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from datautil.common.errors import DataError
+from datautil.common.paths import (
+    build_path_tree,
+    check_no_overlap,
+    get_parts,
+    omit_tree,
+    set_parts,
+    split_path,
+)
 from datautil.pretrain.model import DocumentRecord
-
-
-def _field(raw: dict[str, Any], path: str) -> Any:
-    value: Any = raw
-    for part in path.split("."):
-        if not isinstance(value, dict) or part not in value:
-            return None
-        value = value[part]
-    return value
-
-
-def _remove(raw: dict[str, Any], path: str) -> None:
-    value = raw
-    parts = path.split(".")
-    for part in parts[:-1]:
-        value = value.get(part)
-        if not isinstance(value, dict):
-            return
-    value.pop(parts[-1], None)
 
 
 def validate_fields(fields: Any, location: str) -> dict[str, Any]:
@@ -63,79 +51,16 @@ def validate_fields(fields: Any, location: str) -> dict[str, Any]:
             "fields.metadata must map names to field paths",
             location,
         )
-    for path in [fields["text"], fields.get("id", "id"), *metadata.values()]:
-        if any(
-            not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", part)
-            for part in path.split(".")
-        ):
-            raise DataError(
-                "invalid_document_mapping", f"Invalid field path {path!r}", location
-            )
     paths = [fields["text"], fields.get("id", "id"), *metadata.values()]
-    for index, left in enumerate(paths):
-        if any(
-            left == right
-            or left.startswith(right + ".")
-            or right.startswith(left + ".")
-            for right in paths[index + 1 :]
-        ):
-            raise DataError(
-                "invalid_document_mapping",
-                "Document field paths must not overlap",
-                location,
-            )
+    for path in paths:
+        split_path(path, "invalid_document_mapping", location)
+    check_no_overlap(
+        paths,
+        "invalid_document_mapping",
+        "Document field paths must not overlap",
+        location,
+    )
     return fields
-
-
-def _parse(
-    raw: Any, location: str, source: str, fields: dict[str, Any], fmt: str
-) -> DocumentRecord:
-    if not isinstance(raw, dict):
-        raise DataError("invalid_document", "Expected a document object", location)
-    text = _field(raw, fields["text"])
-    if not isinstance(text, str):
-        raise DataError(
-            "invalid_document", f"Expected text at {fields['text']}", location
-        )
-    record_id = _field(raw, fields.get("id", "id"))
-    if record_id is None:
-        record_id = hashlib.sha256(f"{source}:{location}".encode()).hexdigest()[:24]
-    if not isinstance(record_id, (str, int)) or not str(record_id):
-        raise DataError(
-            "invalid_document",
-            "Document ID must be a nonempty string or integer",
-            location,
-        )
-    metadata: dict[str, Any] = {}
-    if fields.get("preserve_extra", True):
-        metadata = copy.deepcopy(raw)
-        _remove(metadata, fields["text"])
-        _remove(metadata, fields.get("id", "id"))
-        for path in fields.get("metadata", {}).values():
-            _remove(metadata, path)
-    for key, path in fields.get("metadata", {}).items():
-        value = _field(raw, path)
-        if value is not None:
-            metadata[key] = value
-    nested = metadata.pop("metadata", None)
-    if nested is not None:
-        if not isinstance(nested, dict):
-            raise DataError("invalid_document", "metadata must be an object", location)
-        metadata.update(nested)
-    encoded = metadata.pop("metadata_json", None)
-    if encoded is not None:
-        try:
-            decoded = json.loads(encoded)
-        except (TypeError, ValueError) as exc:
-            raise DataError(
-                "invalid_document", "metadata_json must contain a JSON object", location
-            ) from exc
-        if not isinstance(decoded, dict):
-            raise DataError(
-                "invalid_document", "metadata_json must contain a JSON object", location
-            )
-        metadata.update(decoded)
-    return DocumentRecord(str(record_id), text, location, metadata, fmt)
 
 
 class DocumentFormatAdapter:
@@ -155,14 +80,80 @@ class DocumentFormatAdapter:
         )
         self.source = source
         self.name = name
+        self._text_parts = split_path(
+            self.fields["text"], "invalid_document_mapping", name
+        )
+        self._id_parts = split_path(
+            self.fields.get("id", "id"), "invalid_document_mapping", name
+        )
+        self._preserve_extra: bool = self.fields.get("preserve_extra", True)
+        self._meta_items: Tuple[Tuple[str, Tuple[str, ...]], ...] = tuple(
+            (key, split_path(path, "invalid_document_mapping", name))
+            for key, path in self.fields.get("metadata", {}).items()
+        )
+        self._omit_tree = build_path_tree(
+            [self._text_parts, self._id_parts, *(parts for _, parts in self._meta_items)]
+        )
 
     def matches(self, raw: Any) -> bool:
         return isinstance(raw, dict) and isinstance(
-            _field(raw, self.fields["text"]), str
+            get_parts(raw, self._text_parts), str
         )
 
     def parse(self, raw: Any, location: str) -> DocumentRecord:
-        return _parse(raw, location, self.source, self.fields, self.name)
+        if not isinstance(raw, dict):
+            raise DataError("invalid_document", "Expected a document object", location)
+        text = get_parts(raw, self._text_parts)
+        if not isinstance(text, str):
+            raise DataError(
+                "invalid_document",
+                f"Expected text at {self.fields['text']}",
+                location,
+            )
+        record_id = get_parts(raw, self._id_parts)
+        if record_id is None:
+            record_id = hashlib.sha256(f"{self.source}:{location}".encode()).hexdigest()[
+                :24
+            ]
+        if not isinstance(record_id, (str, int)) or not str(record_id):
+            raise DataError(
+                "invalid_document",
+                "Document ID must be a nonempty string or integer",
+                location,
+            )
+        if self._preserve_extra:
+            metadata = omit_tree(raw, self._omit_tree, prune_empty=False)
+        else:
+            metadata = {}
+        for key, parts in self._meta_items:
+            value = get_parts(raw, parts)
+            if value is not None:
+                metadata[key] = value
+        nested = metadata.pop("metadata", None)
+        if nested is not None:
+            if not isinstance(nested, dict):
+                raise DataError(
+                    "invalid_document", "metadata must be an object", location
+                )
+            metadata.update(nested)
+        encoded = metadata.pop("metadata_json", None)
+        if encoded is not None:
+            try:
+                decoded = json.loads(encoded)
+            except (TypeError, ValueError) as exc:
+                raise DataError(
+                    "invalid_document",
+                    "metadata_json must contain a JSON object",
+                    location,
+                ) from exc
+            if not isinstance(decoded, dict):
+                raise DataError(
+                    "invalid_document",
+                    "metadata_json must contain a JSON object",
+                    location,
+                )
+            metadata.update(decoded)
+        return DocumentRecord(str(record_id), text, location, metadata, self.name)
 
     def serialize(self, record: DocumentRecord) -> Dict[str, Any]:
         return {
@@ -170,18 +161,6 @@ class DocumentFormatAdapter:
             "text": record.text,
             "metadata": record.metadata,
         }
-
-
-def _set(raw: Dict[str, Any], path: str, value: Any) -> None:
-    parts = path.split(".")
-    for part in parts[:-1]:
-        child = raw.setdefault(part, {})
-        if not isinstance(child, dict):
-            raise DataError("metadata_conflict", "Conflicting output field: " + path)
-        raw = child
-    if parts[-1] in raw and raw[parts[-1]] != value:
-        raise DataError("metadata_conflict", "Conflicting output field: " + path)
-    raw[parts[-1]] = value
 
 
 class YamlDocumentAdapter:
@@ -218,6 +197,15 @@ class YamlDocumentAdapter:
         ):
             raise DataError("invalid_profile", "Invalid legacy container hint", path)
         self.storage_hint = "jsonl" if hint == "JSONEachRow" else hint
+        self._id_path = self.fields.get("id", "id")
+        self._id_parts = self.codec._id_parts
+        self._text_path = self.fields["text"]
+        self._text_parts = self.codec._text_parts
+        self._mapped_keys = set(self.fields.get("metadata", {}))
+        self._meta_items = tuple(
+            (key, path_str, split_path(path_str, "invalid_document_mapping", path))
+            for key, path_str in self.fields.get("metadata", {}).items()
+        )
 
     def matches(self, raw: Any) -> bool:
         return self.codec.matches(raw)
@@ -226,13 +214,37 @@ class YamlDocumentAdapter:
         return self.codec.parse(raw, location)
 
     def serialize(self, record: DocumentRecord) -> Dict[str, Any]:
-        mapped = self.fields.get("metadata", {})
-        output = copy.deepcopy(
-            {key: value for key, value in record.metadata.items() if key not in mapped}
+        mapped = self._mapped_keys
+        output = {
+            key: value for key, value in record.metadata.items() if key not in mapped
+        }
+        set_parts(
+            output,
+            self._id_parts,
+            record.record_id,
+            path=self._id_path,
+            container_error_code="metadata_conflict",
+            conflict_error_code="metadata_conflict",
+            copy_on_write=True,
         )
-        _set(output, self.fields.get("id", "id"), record.record_id)
-        _set(output, self.fields["text"], record.text)
-        for key, path in mapped.items():
+        set_parts(
+            output,
+            self._text_parts,
+            record.text,
+            path=self._text_path,
+            container_error_code="metadata_conflict",
+            conflict_error_code="metadata_conflict",
+            copy_on_write=True,
+        )
+        for key, path_str, parts in self._meta_items:
             if key in record.metadata:
-                _set(output, path, record.metadata[key])
+                set_parts(
+                    output,
+                    parts,
+                    record.metadata[key],
+                    path=path_str,
+                    container_error_code="metadata_conflict",
+                    conflict_error_code="metadata_conflict",
+                    copy_on_write=True,
+                )
         return output

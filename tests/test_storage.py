@@ -16,7 +16,9 @@ from support import DatautilTestCase, write_jsonl
 
 import datautil
 from datautil.cli import main
+from datautil.common.errors import DataError
 from datautil.common.io import iter_raw, output_writer
+from datautil.common.storage import ParquetStorageBackend
 
 
 class StorageTests(DatautilTestCase):
@@ -411,3 +413,23 @@ class StorageTests(DatautilTestCase):
         )
         self.assertEqual(decoded.returncode, 0, decoded.stderr.decode())
         self.assertEqual([raw for _, raw in iter_raw(str(output))], rows)
+
+    def test_parquet_column_projection_and_cross_batch_precision_guard(self):
+        path = self.root / "projected.parquet"
+        with output_writer(str(path), "parquet") as writer:
+            for index in range(5):
+                writer.write({"id": f"r{index}", "text": f"body-{index}", "extra": index})
+        backend = ParquetStorageBackend()
+        projected = [row for _, row in backend.read(str(path), columns=["text"])]
+        self.assertEqual(projected, [{"text": f"body-{index}"} for index in range(5)])
+
+        lossy = self.root / "lossy.parquet"
+        with self.assertRaises(DataError) as ctx:
+            with output_writer(str(lossy), "parquet") as writer:
+                for _ in range(2048):
+                    writer.write({"x": (1 << 55) + 1})
+                writer.write({"x": 1.5})
+        self.assertIn(
+            ctx.exception.code, {"lossy_storage", "incompatible_storage_schema"}
+        )
+        self.assertFalse(lossy.exists())
