@@ -9,7 +9,10 @@ import yaml
 
 from datautil.common.errors import DataError
 from datautil.common.storage import StorageBackend
-from datautil.conversation.formats import ADAPTERS, detect_record, validate_record
+from datautil.conversation.formats import (
+    _BUILTINS,
+    validate_record,
+)
 from datautil.conversation.profiles import YamlFormatAdapter
 from datautil.pretrain.formats import DocumentFormatAdapter, YamlDocumentAdapter
 
@@ -73,11 +76,24 @@ def _validate_document(record: Any) -> None:
 
 
 class RecordFormats:
+    """Explicit, self-contained format registry independent of ambient ContextVars."""
+
     def __init__(self, profiles: List[RecordAdapter]) -> None:
         self.codecs: Dict[str, RecordCodec] = {
             name: RecordCodec(adapter, validate_record)
-            for name, adapter in ADAPTERS.items()
+            for name, adapter in _BUILTINS.items()
         }
+        self._custom_conversation: List[RecordCodec] = []
+        for profile in profiles:
+            if profile.record_kind == "conversation":
+                if profile.name in self.codecs:
+                    raise DataError(
+                        "invalid_profile",
+                        f"Profile name {profile.name!r} is reserved",
+                    )
+                codec = RecordCodec(profile, validate_record)
+                self.codecs[profile.name] = codec
+                self._custom_conversation.append(codec)
         self.codecs["document"] = RecordCodec(
             DocumentFormatAdapter(), _validate_document
         )
@@ -95,11 +111,26 @@ class RecordFormats:
         return self.codecs[name]
 
     def matches(self, raw: Any) -> List[str]:
-        return detect_record(raw) + [
-            name
-            for name, codec in self.codecs.items()
-            if codec.record_kind == "document" and codec.adapter.matches(raw)
-        ]
+        if not isinstance(raw, dict):
+            return []
+        found: List[str] = []
+        if isinstance(raw.get("messages"), list):
+            found.append("openai-messages")
+        if isinstance(raw.get("conversations"), list):
+            found.append("sharegpt")
+        if all(
+            isinstance(raw.get(key), str)
+            for key in ("instruction", "input", "output")
+        ):
+            found.append("alpaca")
+        for codec in self._custom_conversation:
+            matcher = getattr(codec.adapter, "matches", None)
+            if matcher is not None and matcher(raw):
+                found.append(codec.name)
+        for name, codec in self.codecs.items():
+            if codec.record_kind == "document" and codec.adapter.matches(raw):
+                found.append(name)
+        return found
 
     def select(self, raw: Any, location: str) -> RecordCodec:
         names = self.matches(raw)

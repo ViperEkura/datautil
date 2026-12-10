@@ -1,5 +1,9 @@
+import io
 import json
-from contextlib import contextmanager
+import threading
+import time
+from collections import Counter
+from contextlib import contextmanager, redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -261,3 +265,146 @@ class ClassifyTests(DatautilTestCase):
         path.write_text("", encoding="utf-8")
         self.assertEqual(main(["stats", str(path)]), 1)
         self.assertEqual(main(["stats", str(path), "--by", "domain"]), 0)
+
+    def test_classify_workers_retries_and_resume(self):
+        source = self.root / "source.jsonl"
+        out_serial = self.root / "serial.jsonl"
+        out_parallel = self.root / "parallel.jsonl"
+        write_jsonl(
+            source,
+            [
+                {
+                    "id": f"r{index:03d}",
+                    "messages": [
+                        {"role": "user", "content": f"Write Python code {index}"},
+                        {"role": "assistant", "content": f"print({index})"},
+                    ],
+                }
+                for index in range(12)
+            ],
+        )
+        lock = threading.Lock()
+        attempts: Counter[str] = Counter()
+        requests: list[str] = []
+
+        class FlakyHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                text = body["messages"][-1]["content"]
+                time.sleep(0.01)
+                with lock:
+                    requests.append(text)
+                    attempts[text] += 1
+                    attempt = attempts[text]
+                if attempt == 1:
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        json.dumps({"error": {"message": "transient", "type": "api_error"}}).encode()
+                    )
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "id": "chatcmpl-test",
+                            "object": "chat.completion",
+                            "created": 0,
+                            "model": "mock",
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "finish_reason": "stop",
+                                    "message": {"role": "assistant", "content": "code"},
+                                }
+                            ],
+                        }
+                    ).encode()
+                )
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FlakyHandler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}/v1"
+        try:
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "NO_PROXY": "127.0.0.1,localhost,::1",
+                        "no_proxy": "127.0.0.1,localhost,::1",
+                        "DATAUTIL_API_KEY": "test",
+                    },
+                ),
+                redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(
+                    main(
+                        [
+                            "analyze",
+                            "classify",
+                            str(source),
+                            "-o",
+                            str(out_parallel),
+                            "--all",
+                            "--model",
+                            "mock",
+                            "--base-url",
+                            base_url,
+                            "--workers",
+                            "4",
+                            "--max-retries",
+                            "2",
+                        ]
+                    ),
+                    0,
+                )
+                self.assertEqual(len(requests), 24)
+                before = len(requests)
+                self.assertEqual(
+                    main(
+                        [
+                            "analyze",
+                            "classify",
+                            str(source),
+                            "-o",
+                            str(out_parallel),
+                            "--all",
+                            "--model",
+                            "mock",
+                            "--base-url",
+                            base_url,
+                            "--resume",
+                        ]
+                    ),
+                    0,
+                )
+                self.assertEqual(len(requests), before)
+                self.assertEqual(
+                    main(
+                        [
+                            "analyze",
+                            "classify",
+                            str(source),
+                            "-o",
+                            str(out_serial),
+                            "--all",
+                            "--model",
+                            "mock",
+                            "--base-url",
+                            base_url,
+                        ]
+                    ),
+                    0,
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        self.assertEqual(out_parallel.read_bytes(), out_serial.read_bytes())

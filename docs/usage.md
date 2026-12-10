@@ -193,7 +193,7 @@ datautil analyze labels labels.jsonl --by domain
 
 `analyze classify` requires `--sample N` or `--all`. It uses the OpenAI Python SDK to send selected conversations to the configured Chat Completions endpoint and may incur provider charges. `--type subject` assigns a domain; `--type usage` assigns a use category. Pass `--labels` to load custom labels from YAML.
 
-Classification processes selected records one at a time. Its report retains at most 1,000 failure details; `issue_count` gives the full count and `issues_truncated` indicates whether details were capped.
+Classification defaults to one request at a time with no retries. Pass `--workers N` for concurrent requests in deterministic input order, `--max-retries N` for exponential backoff on transient API errors, and `--resume` to reuse existing labels in `OUTPUT` and append incrementally. Its report retains at most 1,000 failure details; `issue_count` gives the full count and `issues_truncated` indicates whether details were capped.
 
 ## Clean, sample, split, and run a pipeline
 

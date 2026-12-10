@@ -8,7 +8,11 @@ from pathlib import Path
 
 from support import DatautilTestCase, write_jsonl
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 from datautil.application.commands import execute
+from datautil.application.datasets import RecordFormats, load_dataset_profiles
 from datautil.application.parser import _parser
 from datautil.application.results import CommandSpec
 from datautil.cli import main
@@ -116,3 +120,58 @@ class ArchitectureTests(DatautilTestCase):
                                     ),
                                     path,
                                 )
+
+    def test_record_formats_is_independent_of_global_contextvar(self):
+        profile = self.root / "pair.yaml"
+        profile.write_text(
+            "version: 1\nname: isolated-pair\nlayout: pair\nfields:\n"
+            "  prompt: q\n  completion: a\n",
+            encoding="utf-8",
+        )
+        profiles = load_dataset_profiles([str(profile)])
+        formats = RecordFormats(profiles)
+        codec = formats.get("isolated-pair")
+        self.assertEqual(codec.record_kind, "conversation")
+        self.assertEqual(formats.matches({"q": "hi", "a": "hello"}), ["isolated-pair"])
+
+    def test_pretrain_index_command_result_uses_string_dataset_path(self):
+        parquet = self.root / "doc.parquet"
+        pq.write_table(
+            pa.table({"text": ["A valid English document with enough characters to keep."]}),
+            parquet,
+        )
+        manifest = self.root / "manifest.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "status": "downloaded",
+                    "files": [
+                        {
+                            "category": "web2_en",
+                            "output_file": parquet.name,
+                            "bytes": parquet.stat().st_size,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_dir = self.root / "idx"
+        parsed = _parser().parse_args(
+            [
+                "prepare",
+                "pretrain-index",
+                "--manifest",
+                str(manifest),
+                "--output",
+                str(out_dir),
+                "--profile",
+                "astrai-100b",
+                "--shards",
+                "2",
+            ]
+        )
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            result = execute(CommandSpec(parsed.command, vars(parsed)))
+        self.assertEqual(result.exit_code, 0)
+        self.assertIsInstance(result.datasets["output"], str)

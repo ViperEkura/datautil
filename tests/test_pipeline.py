@@ -1,5 +1,6 @@
 from support import DatautilTestCase, write_jsonl
 
+from datautil.application.pipeline import PipelineRunner
 from datautil.cli import main
 from datautil.common.errors import DataError
 from datautil.common.io import iter_raw
@@ -107,3 +108,28 @@ class PipelineTests(DatautilTestCase):
         ):
             with self.subTest(rule=rule), self.assertRaises(DataError):
                 validate_rules({"version": 1, "rules": [rule]})
+
+    def test_pipeline_statically_validates_all_steps_before_step_one(self):
+        source = self.root / "source.jsonl"
+        step1_out = self.root / "step1.jsonl"
+        config = self.root / "bad_pipeline.yaml"
+        write_jsonl(source, [{"instruction": "Hi", "input": "", "output": "Hello"}])
+        config.write_text(
+            "version: 1\nsteps:\n"
+            "  - id: first\n"
+            "    command: format convert\n"
+            "    input: source.jsonl\n"
+            "    output: step1.jsonl\n"
+            "    from: alpaca\n"
+            "    to: openai-messages\n"
+            "  - id: broken\n"
+            "    command: prepare sample\n"
+            "    input: '@first'\n"
+            "    output: step2.jsonl\n"
+            "    nonexistent_flag: 123\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(DataError) as ctx:
+            PipelineRunner().run(str(config))
+        self.assertEqual(ctx.exception.code, "invalid_pipeline")
+        self.assertFalse(step1_out.exists())

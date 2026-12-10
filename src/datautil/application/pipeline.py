@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import io
 import json
+from contextlib import redirect_stderr
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable
 
 import yaml
 
@@ -13,6 +15,34 @@ from datautil.application.results import CommandResult, CommandSpec
 from datautil.application.routing import COMMAND_PATHS, resolve_operation
 from datautil.common.errors import DataError
 
+_ALLOWED_PIPELINE_OPERATIONS = frozenset(
+    {
+        "validate",
+        "convert",
+        "clean",
+        "analyze",
+        "dedup scan",
+        "dedup apply",
+        "classify",
+        "stats",
+        "sample",
+        "split",
+    }
+)
+_PATH_KEYS = frozenset(
+    {
+        "input",
+        "output",
+        "train",
+        "test",
+        "groups",
+        "report",
+        "labels",
+        "taxonomy",
+        "rules",
+    }
+)
+
 
 @dataclass
 class OperationResult:
@@ -21,30 +51,44 @@ class OperationResult:
     messages: list[tuple[str, str]] = field(default_factory=list)
 
 
-class Operation(Protocol):
-    def run(self, input_path: str, context: dict[str, Any]) -> OperationResult: ...
+@dataclass(frozen=True)
+class PlannedStep:
+    identifier: str
+    operation: str
+    spec: CommandSpec
+    datasets: dict[str, str]
+    reports: dict[str, str]
+
+
+def _resolve_path(base: Path, raw: str) -> str:
+    return str(base / raw) if not Path(raw).is_absolute() else str(raw)
 
 
 class PipelineRunner:
-    """Run a reproducible sequence of CLI operations from a YAML file.
+    """Validate and execute a reproducible sequence of CLI operations from YAML.
 
-    Each step has an id, command, input, and command-specific options. An input
-    beginning with @ references a previous step's primary dataset output.
+    All steps, dataset references, and command arguments are statically
+    validated before step 1 begins so configuration errors fail immediately.
     """
 
-    def run(
-        self, config_path: str, on_step: Callable[[CommandResult], None] | None = None
-    ) -> OperationResult:
-        config = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    def plan(self, config_path: str) -> list[PlannedStep]:
+        try:
+            config = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            raise DataError("invalid_pipeline", str(exc), config_path) from exc
         if (
             not isinstance(config, dict)
             or not isinstance(config.get("steps"), list)
             or config.get("version", 1) != 1
         ):
             raise DataError("invalid_pipeline", "Pipeline needs a steps list")
-        result = OperationResult()
-        used: set[str] = set()
+
+        parser = _parser()
         base = Path(config_path).resolve().parent
+        used: set[str] = set()
+        known_datasets: dict[str, str] = {}
+        planned: list[PlannedStep] = []
+
         for step in config["steps"]:
             if (
                 not isinstance(step, dict)
@@ -63,18 +107,7 @@ class PipelineRunner:
                 raise DataError(
                     "invalid_pipeline", f"Unsupported pipeline command {command}"
                 ) from exc
-            if operation not in {
-                "validate",
-                "convert",
-                "clean",
-                "analyze",
-                "dedup scan",
-                "dedup apply",
-                "classify",
-                "stats",
-                "sample",
-                "split",
-            }:
+            if operation not in _ALLOWED_PIPELINE_OPERATIONS:
                 raise DataError(
                     "invalid_pipeline", f"Unsupported pipeline command {command}"
                 )
@@ -84,35 +117,21 @@ class PipelineRunner:
                     continue
                 if isinstance(value, str) and value.startswith("@"):
                     reference = value[1:]
-                    if reference not in result.datasets:
+                    if reference not in known_datasets:
                         raise DataError(
                             "invalid_pipeline",
                             f"Unknown dataset reference @{reference}",
                         )
-                    value = result.datasets[reference]
+                    value = known_datasets[reference]
                 elif (
-                    key
-                    in {
-                        "input",
-                        "output",
-                        "train",
-                        "test",
-                        "groups",
-                        "report",
-                        "labels",
-                        "taxonomy",
-                        "rules",
-                    }
+                    key in _PATH_KEYS
                     and isinstance(value, str)
                     and value != "-"
                     and not Path(value).is_absolute()
                 ):
                     value = str(base / value)
                 elif key == "format_config" and isinstance(value, list):
-                    value = [
-                        str(base / item) if not Path(item).is_absolute() else item
-                        for item in value
-                    ]
+                    value = [_resolve_path(base, item) for item in value]
                 elif (
                     key == "format_config"
                     and isinstance(value, str)
@@ -136,8 +155,46 @@ class PipelineRunner:
                         args.extend([flag, str(item)])
                 elif value is not None:
                     args.extend([flag, str(value)])
-            parsed = _parser().parse_args(args)
-            command_result = execute(CommandSpec(parsed.command, vars(parsed)))
+
+            error_stream = io.StringIO()
+            try:
+                with redirect_stderr(error_stream):
+                    parsed = parser.parse_args(args)
+            except SystemExit as exc:
+                detail = error_stream.getvalue().strip() or f"Invalid arguments for step {identifier}"
+                raise DataError("invalid_pipeline", detail) from exc
+
+            step_datasets: dict[str, str] = {}
+            step_reports: dict[str, str] = {}
+            if operation == "analyze" and "output" in step:
+                step_reports[identifier] = _resolve_path(base, step["output"])
+            elif "output" in step:
+                step_datasets[identifier] = _resolve_path(base, step["output"])
+            elif "train" in step:
+                step_datasets[identifier + ".train"] = _resolve_path(base, step["train"])
+                step_datasets[identifier + ".test"] = _resolve_path(base, step["test"])
+            if "report" in step:
+                step_reports[identifier] = _resolve_path(base, step["report"])
+
+            known_datasets.update(step_datasets)
+            planned.append(
+                PlannedStep(
+                    identifier=identifier,
+                    operation=operation,
+                    spec=CommandSpec(parsed.command, vars(parsed)),
+                    datasets=step_datasets,
+                    reports=step_reports,
+                )
+            )
+        return planned
+
+    def run(
+        self, config_path: str, on_step: Callable[[CommandResult], None] | None = None
+    ) -> OperationResult:
+        planned_steps = self.plan(config_path)
+        result = OperationResult()
+        for step in planned_steps:
+            command_result = execute(step.spec)
             if on_step is None:
                 result.messages.extend(command_result.messages)
             else:
@@ -145,36 +202,9 @@ class PipelineRunner:
             status = command_result.exit_code
             if status != 0:
                 raise DataError(
-                    "pipeline_step_failed", f"Step {identifier} exited with {status}"
+                    "pipeline_step_failed",
+                    f"Step {step.identifier} exited with {status}",
                 )
-            if operation == "analyze" and "output" in step:
-                report_path = step["output"]
-                result.reports[identifier] = (
-                    str(base / report_path)
-                    if not Path(report_path).is_absolute()
-                    else str(report_path)
-                )
-            elif "output" in step:
-                result.datasets[identifier] = (
-                    str(base / step["output"])
-                    if not Path(step["output"]).is_absolute()
-                    else str(step["output"])
-                )
-            elif "train" in step:
-                result.datasets[identifier + ".train"] = (
-                    str(base / step["train"])
-                    if not Path(step["train"]).is_absolute()
-                    else str(step["train"])
-                )
-                result.datasets[identifier + ".test"] = (
-                    str(base / step["test"])
-                    if not Path(step["test"]).is_absolute()
-                    else str(step["test"])
-                )
-            if "report" in step:
-                result.reports[identifier] = (
-                    str(base / step["report"])
-                    if not Path(step["report"]).is_absolute()
-                    else str(step["report"])
-                )
+            result.datasets.update(step.datasets)
+            result.reports.update(step.reports)
         return result

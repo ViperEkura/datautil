@@ -172,6 +172,23 @@ def _argument_templates() -> Dict[str, argparse.ArgumentParser]:
         help="OpenAI-compatible model ID; or set DATAUTIL_MODEL",
     )
     classify.add_argument("--api-key-env", default="DATAUTIL_API_KEY")
+    classify.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Concurrent classification requests (default 1)",
+    )
+    classify.add_argument(
+        "--max-retries",
+        type=int,
+        default=0,
+        help="Retries on transient API errors with exponential backoff (default 0)",
+    )
+    classify.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse existing classified records in OUTPUT and append incrementally",
+    )
     classify.add_argument("--report")
     profile_option(classify)
 
