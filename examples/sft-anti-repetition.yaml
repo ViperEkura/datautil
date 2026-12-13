@@ -1,0 +1,23 @@
+version: 1
+rules:
+  - op: trim_content
+    roles: [user, assistant]
+  - op: drop_empty_messages
+  # Drop records with trailing loops, malformed <think> tags, or unclosed code blocks.
+  - op: keep_if
+    conditions:
+      no_trailing_loop: true
+      no_malformed_thinking: true
+      no_unclosed_code_fence: true
+  # Drop records with high intra-sample line, paragraph, n-gram, or low-entropy repetition.
+  - op: keep_if
+    conditions:
+      max_dup_line_ratio: 0.30
+      max_dup_paragraph_ratio: 0.30
+      max_dup_ngram_ratio: 0.25
+      max_tail_dup_ngram_ratio: 0.35
+      min_compression_ratio: 0.20
+  # Drop agent trajectories stuck in consecutive identical tool calls.
+  - op: keep_if
+    conditions:
+      max_repeated_tool_calls: 2

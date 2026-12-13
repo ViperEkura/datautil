@@ -62,6 +62,24 @@ def _argument_templates() -> Dict[str, argparse.ArgumentParser]:
     )
     profile_option(analysis)
 
+    repetition = command(
+        "repetition",
+        "Detect intra-sample repetition, trailing loops, truncation, and tool loops",
+    )
+    repetition.add_argument("input")
+    repetition.add_argument(
+        "-o", "--output", help="Write flagged record details JSONL; omit for summary only"
+    )
+    repetition.add_argument("--from", dest="source_format")
+    repetition.add_argument("--max-dup-line-ratio", type=float, default=0.30)
+    repetition.add_argument("--max-dup-paragraph-ratio", type=float, default=0.30)
+    repetition.add_argument("--max-dup-ngram-ratio", type=float, default=0.25)
+    repetition.add_argument("--max-tail-dup-ngram-ratio", type=float, default=0.35)
+    repetition.add_argument("--min-compression-ratio", type=float, default=0.20)
+    repetition.add_argument("--max-repeated-tool-calls", type=int, default=2)
+    repetition.add_argument("--report")
+    profile_option(repetition)
+
     validation = command(
         "validate", "Validate conversation source and target compatibility"
     )

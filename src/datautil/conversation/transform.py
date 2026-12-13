@@ -13,16 +13,38 @@ from datautil.common.index import DiskIndex
 from datautil.common.io import container_for, iter_raw, output_writer
 from datautil.conversation.formats import ADAPTERS, validate_record
 from datautil.conversation.model import Conversation, DatasetRecord
+from datautil.conversation.repetition import inspect_conversation_repetition
 
 _ROLES = {"system", "developer", "user", "assistant", "tool"}
-_FILTER_KEYS = {
+_RATIO_FILTER_KEYS = {
+    "max_dup_line_ratio",
+    "max_dup_paragraph_ratio",
+    "max_dup_ngram_ratio",
+    "max_tail_dup_ngram_ratio",
+    "min_compression_ratio",
+}
+_BOOL_FILTER_KEYS = {
+    "no_trailing_loop",
+    "no_malformed_thinking",
+    "no_unclosed_code_fence",
+}
+_INT_FILTER_KEYS = {
     "min_messages",
     "max_messages",
     "min_chars",
     "max_chars",
-    "roles_all",
-    "roles_any",
+    "max_assistant_chars",
+    "max_thinking_chars",
+    "max_repeated_tool_calls",
 }
+_REPETITION_FILTER_KEYS = (
+    _RATIO_FILTER_KEYS
+    | _BOOL_FILTER_KEYS
+    | {"max_assistant_chars", "max_thinking_chars", "max_repeated_tool_calls"}
+)
+_FILTER_KEYS = (
+    _INT_FILTER_KEYS | _RATIO_FILTER_KEYS | _BOOL_FILTER_KEYS | {"roles_all", "roles_any"}
+)
 
 
 def load_rules(path: str) -> list[dict[str, Any]]:
@@ -99,6 +121,29 @@ def validate_rules(document: Any, source: str = "rules") -> list[dict[str, Any]]
                         raise DataError(
                             "invalid_rules", f"{key} must be a list of roles", location
                         )
+                elif key in _BOOL_FILTER_KEYS:
+                    if type(value) is not bool:
+                        raise DataError(
+                            "invalid_rules", f"{key} must be a boolean", location
+                        )
+                elif key in _RATIO_FILTER_KEYS:
+                    if (
+                        type(value) not in {int, float}
+                        or (key == "min_compression_ratio" and not (0 < value <= 1))
+                        or (key != "min_compression_ratio" and not (0 <= value <= 1))
+                    ):
+                        raise DataError(
+                            "invalid_rules",
+                            f"{key} must be a number in [0, 1]",
+                            location,
+                        )
+                elif key == "max_repeated_tool_calls":
+                    if type(value) is not int or value < 1:
+                        raise DataError(
+                            "invalid_rules",
+                            f"{key} must be a positive integer",
+                            location,
+                        )
                 elif not isinstance(value, int) or isinstance(value, bool) or value < 0:
                     raise DataError(
                         "invalid_rules",
@@ -136,7 +181,7 @@ def _keep(record: DatasetRecord, conditions: dict[str, Any]) -> bool:
     count = len(messages)
     chars = sum(len(message.content) for message in messages)
     roles = {message.role for message in messages}
-    return (
+    basic_ok = (
         ("min_messages" not in conditions or count >= conditions["min_messages"])
         and ("max_messages" not in conditions or count <= conditions["max_messages"])
         and ("min_chars" not in conditions or chars >= conditions["min_chars"])
@@ -146,6 +191,59 @@ def _keep(record: DatasetRecord, conditions: dict[str, Any]) -> bool:
             "roles_any" not in conditions or bool(set(conditions["roles_any"]) & roles)
         )
     )
+    if not basic_ok:
+        return False
+    if not (conditions.keys() & _REPETITION_FILTER_KEYS):
+        return True
+    rep = inspect_conversation_repetition(record)
+    if (
+        "max_dup_line_ratio" in conditions
+        and rep.max_dup_line_ratio > conditions["max_dup_line_ratio"]
+    ):
+        return False
+    if (
+        "max_dup_paragraph_ratio" in conditions
+        and rep.max_dup_paragraph_ratio > conditions["max_dup_paragraph_ratio"]
+    ):
+        return False
+    if (
+        "max_dup_ngram_ratio" in conditions
+        and rep.max_dup_ngram_ratio > conditions["max_dup_ngram_ratio"]
+    ):
+        return False
+    if (
+        "max_tail_dup_ngram_ratio" in conditions
+        and rep.max_tail_dup_ngram_ratio > conditions["max_tail_dup_ngram_ratio"]
+    ):
+        return False
+    if (
+        "min_compression_ratio" in conditions
+        and rep.min_compression_ratio is not None
+        and rep.min_compression_ratio < conditions["min_compression_ratio"]
+    ):
+        return False
+    if conditions.get("no_trailing_loop") and rep.has_trailing_loop:
+        return False
+    if conditions.get("no_malformed_thinking") and rep.malformed_thinking:
+        return False
+    if conditions.get("no_unclosed_code_fence") and rep.has_unclosed_code_fence:
+        return False
+    if (
+        "max_repeated_tool_calls" in conditions
+        and rep.max_repeated_tool_calls > conditions["max_repeated_tool_calls"]
+    ):
+        return False
+    if (
+        "max_assistant_chars" in conditions
+        and rep.assistant_chars > conditions["max_assistant_chars"]
+    ):
+        return False
+    if (
+        "max_thinking_chars" in conditions
+        and rep.thinking_chars > conditions["max_thinking_chars"]
+    ):
+        return False
+    return True
 
 
 def apply_rules(

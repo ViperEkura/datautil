@@ -21,6 +21,7 @@ _ALLOWED_PIPELINE_OPERATIONS = frozenset(
         "convert",
         "clean",
         "analyze",
+        "repetition",
         "dedup scan",
         "dedup apply",
         "classify",
@@ -166,7 +167,7 @@ class PipelineRunner:
 
             step_datasets: dict[str, str] = {}
             step_reports: dict[str, str] = {}
-            if operation == "analyze" and "output" in step:
+            if operation in {"analyze", "repetition"} and "output" in step:
                 step_reports[identifier] = _resolve_path(base, step["output"])
             elif "output" in step:
                 step_datasets[identifier] = _resolve_path(base, step["output"])

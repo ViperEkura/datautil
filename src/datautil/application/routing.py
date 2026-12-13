@@ -11,6 +11,7 @@ COMMAND_PATHS: Dict[str, str] = {
     "inspect": "analyze inspect",
     "validate": "analyze validate",
     "analyze": "analyze summary",
+    "repetition": "analyze repetition",
     "stats": "analyze labels",
     "classify": "analyze classify",
     "clean": "prepare clean",

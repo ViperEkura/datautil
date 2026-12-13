@@ -4,7 +4,21 @@ import re
 from typing import Any
 
 from datautil.common.errors import DataError
+from datautil.common.repetition import measure_text_repetition
 from datautil.pretrain.model import DocumentRecord
+
+_REPETITION_RATIO_KEYS = {
+    "max_dup_line_ratio",
+    "max_dup_paragraph_ratio",
+    "max_dup_ngram_ratio",
+    "max_tail_dup_ngram_ratio",
+    "min_compression_ratio",
+}
+_REPETITION_BOOL_KEYS = {
+    "no_trailing_loop",
+    "no_unclosed_code_fence",
+}
+_REPETITION_KEYS = _REPETITION_RATIO_KEYS | _REPETITION_BOOL_KEYS
 
 
 def validate_document_quality(value: Any, source: str) -> dict[str, Any]:
@@ -14,10 +28,11 @@ def validate_document_quality(value: Any, source: str) -> dict[str, Any]:
         "max_chars",
         "presets",
         "language",
+        "repetition",
     }:
         raise DataError(
             "invalid_pretrain_config",
-            "quality supports min_chars, max_chars, presets, and language",
+            "quality supports min_chars, max_chars, presets, language, and repetition",
             source,
         )
     for key in ("min_chars", "max_chars"):
@@ -53,6 +68,35 @@ def validate_document_quality(value: Any, source: str) -> dict[str, Any]:
         raise DataError(
             "invalid_pretrain_config", "quality.language must be a string", source
         )
+    if "repetition" in value and value["repetition"] is not None:
+        rep = value["repetition"]
+        if not isinstance(rep, dict) or not rep or set(rep) - _REPETITION_KEYS:
+            raise DataError(
+                "invalid_pretrain_config",
+                "quality.repetition has unsupported or empty options",
+                source,
+            )
+        for key, item in rep.items():
+            if key in _REPETITION_BOOL_KEYS:
+                if type(item) is not bool:
+                    raise DataError(
+                        "invalid_pretrain_config",
+                        f"quality.repetition.{key} must be a boolean",
+                        source,
+                    )
+            elif key == "min_compression_ratio":
+                if type(item) not in {int, float} or not (0 < item <= 1):
+                    raise DataError(
+                        "invalid_pretrain_config",
+                        f"quality.repetition.{key} must be in (0, 1]",
+                        source,
+                    )
+            elif type(item) not in {int, float} or not (0 <= item <= 1):
+                raise DataError(
+                    "invalid_pretrain_config",
+                    f"quality.repetition.{key} must be in [0, 1]",
+                    source,
+                )
     return value
 
 
@@ -77,6 +121,62 @@ def document_quality_issues(
     check("min_chars", len(text), "min", quality.get("min_chars", 1))
     if "max_chars" in quality:
         check("max_chars", len(text), "max", quality["max_chars"])
+    rep_cfg = quality.get("repetition")
+    if rep_cfg:
+        rep = measure_text_repetition(text)
+        if "max_dup_line_ratio" in rep_cfg:
+            check(
+                "repetition.duplicate_line_ratio",
+                round(rep.duplicate_line_ratio, 4),
+                "max",
+                rep_cfg["max_dup_line_ratio"],
+            )
+        if "max_dup_paragraph_ratio" in rep_cfg:
+            check(
+                "repetition.duplicate_paragraph_ratio",
+                round(rep.duplicate_paragraph_ratio, 4),
+                "max",
+                rep_cfg["max_dup_paragraph_ratio"],
+            )
+        if "max_dup_ngram_ratio" in rep_cfg:
+            check(
+                "repetition.duplicate_ngram_ratio",
+                round(rep.duplicate_ngram_ratio, 4),
+                "max",
+                rep_cfg["max_dup_ngram_ratio"],
+            )
+        if "max_tail_dup_ngram_ratio" in rep_cfg:
+            check(
+                "repetition.tail_duplicate_ngram_ratio",
+                round(rep.tail_duplicate_ngram_ratio, 4),
+                "max",
+                rep_cfg["max_tail_dup_ngram_ratio"],
+            )
+        if "min_compression_ratio" in rep_cfg and rep.compression_ratio is not None:
+            check(
+                "repetition.compression_ratio",
+                round(rep.compression_ratio, 4),
+                "min",
+                rep_cfg["min_compression_ratio"],
+            )
+        if rep_cfg.get("no_trailing_loop") and rep.trailing_loop.detected:
+            issues.append(
+                {
+                    "rule": "repetition.trailing_loop",
+                    "value": True,
+                    "operator": "exclude",
+                    "threshold": False,
+                }
+            )
+        if rep_cfg.get("no_unclosed_code_fence") and rep.unclosed_code_fence:
+            issues.append(
+                {
+                    "rule": "repetition.unclosed_code_fence",
+                    "value": True,
+                    "operator": "exclude",
+                    "threshold": False,
+                }
+            )
     presets = quality.get("presets", [])
     if not presets:
         return issues
