@@ -18,6 +18,10 @@ _UNIT_RE = re.compile(
 )
 _ASCII_UNIT_RE = re.compile(r"[a-z0-9_]+")
 _FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+# Pure Markdown/LaTeX/code structural delimiter lines (e.g. "---", "$$", "```", "|---|---|", "}").
+_STRUCTURAL_DELIM_RE = re.compile(
+    r"^(?:[-=_*]{3,}|`{3,}|~{3,}|\$\$|\\\[|\\\]|\|(?:[\s:\-]+\|)+|[{}()\[\];,]+)$"
+)
 
 _TAIL_WINDOW_CHARS = 2000
 _TAIL_NGRAM_WINDOW_CHARS = 1000
@@ -110,10 +114,15 @@ def _excess_duplicate_ratios(items: list[str], min_items: int) -> tuple[float, f
 
 
 def _lines_and_paragraphs(text: str) -> tuple[list[str], list[str]]:
-    """Extract non-empty stripped lines and whitespace-normalized blank-line paragraphs in one pass."""
+    """Extract non-empty content lines and whitespace-normalized paragraphs in one pass.
+
+    Pure Markdown/LaTeX/code structural delimiter lines (such as ``---``, ``$$``,
+    ````` ``` `````, or ``|---|---|``) are excluded so structured formatting does not
+    inflate duplicate line/paragraph ratios.
+    """
     if "\n" not in text:
         stripped = text.strip()
-        if not stripped:
+        if not stripped or _STRUCTURAL_DELIM_RE.match(stripped):
             return [], []
         return [stripped], [stripped]
     lines: list[str] = []
@@ -121,11 +130,17 @@ def _lines_and_paragraphs(text: str) -> tuple[list[str], list[str]]:
     cur: list[str] = []
     append_line = lines.append
     append_cur = cur.append
+    delim_match = _STRUCTURAL_DELIM_RE.match
     for raw_line in text.splitlines():
         stripped = raw_line.strip()
         if stripped:
-            append_line(stripped)
-            append_cur(stripped)
+            if not delim_match(stripped):
+                append_line(stripped)
+                append_cur(stripped)
+            elif cur:
+                para_groups.append(cur)
+                cur = []
+                append_cur = cur.append
         elif cur:
             para_groups.append(cur)
             cur = []
