@@ -238,3 +238,95 @@ class StreamingTests(DatautilTestCase):
             [item for _, item in iter_raw(str(outputs[0]))],
             [item for _, item in iter_raw(str(outputs[1]))],
         )
+
+    def test_disk_index_spills_cleanly_past_memory_limit(self):
+        from datautil.common.index import DiskIndex
+
+        with DiskIndex(str(self.root), memory_limit=4) as idx:
+            for i in range(3):
+                self.assertTrue(idx.add_unique(f"id-{i}", f"file:{i}"))
+            # Still in memory mode, no SQLite file yet.
+            self.assertFalse((self.root / "index.sqlite3").exists())
+            self.assertFalse(idx.add_unique("id-1", "file:dup"))
+            self.assertEqual(idx.first_location("id-1"), "file:1")
+
+            # Reaching memory_limit spills cleanly to SQLite.
+            self.assertTrue(idx.add_unique("id-3", "file:3"))
+            self.assertTrue((self.root / "index.sqlite3").exists())
+            self.assertTrue(idx.add_unique("id-4", "file:4"))
+            self.assertFalse(idx.add_unique("id-0", "file:dup0"))
+            self.assertFalse(idx.add_unique("id-4", "file:dup4"))
+            self.assertEqual(idx.first_location("id-0"), "file:0")
+            self.assertEqual(idx.first_location("id-4"), "file:4")
+
+    def test_dedup_scan_exact_and_token_spill_equivalence(self):
+        import datautil.conversation.dedup as conv_dedup
+
+        source = self.root / "spill.jsonl"
+        write_jsonl(
+            source,
+            [
+                {
+                    "id": f"r{i}",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": f"Prompt text number {i % 5} with enough words for shingles.",
+                        },
+                        {
+                            "role": "assistant",
+                            "content": f"Answer text number {i % 5} with distinct content.",
+                        },
+                    ],
+                }
+                for i in range(12)
+            ],
+        )
+        records = list(read_records(str(source)))
+        for threshold in (0.8, 1.0):
+            in_mem = conv_dedup.dedup_scan(records, threshold=threshold)
+            with (
+                patch.object(conv_dedup, "_EXACT_CACHE_MAX_ITEMS", 2),
+                patch.object(conv_dedup, "_TOKEN_CACHE_MAX_ITEMS", 2),
+            ):
+                spilled = conv_dedup.dedup_scan(records, threshold=threshold)
+            self.assertEqual(spilled, in_mem)
+
+    def test_split_memory_fast_path_matches_sqlite_spill(self):
+        from datautil.conversation.sampling import GroupIndex, split_file
+
+        source = self.root / "split_src.jsonl"
+        groups = self.root / "split_groups.jsonl"
+        write_jsonl(
+            source,
+            [
+                {
+                    "id": f"r{i:04d}",
+                    "messages": [{"role": "user", "content": f"msg {i}"}],
+                }
+                for i in range(60)
+            ],
+        )
+        write_jsonl(
+            groups,
+            [
+                {"group_id": "g1", "record_ids": ["r0001", "r0002", "r0003"], "pairs": []},
+                {"group_id": "g2", "record_ids": ["r0010", "r0011"], "pairs": []},
+            ],
+        )
+        t1, e1 = self.root / "tr_mem.jsonl", self.root / "te_mem.jsonl"
+        t2, e2 = self.root / "tr_sql.jsonl", self.root / "te_sql.jsonl"
+        split_file(str(source), str(t1), str(e1), "openai-messages", 0.2, 42, str(groups))
+
+        orig_init = GroupIndex.__init__
+        with patch.object(
+            GroupIndex,
+            "__init__",
+            lambda self_idx, directory: orig_init(self_idx, directory, memory_limit=10),
+        ):
+            split_file(
+                str(source), str(t2), str(e2), "openai-messages", 0.2, 42, str(groups)
+            )
+        self.assertEqual(t1.read_bytes(), t2.read_bytes())
+        self.assertEqual(e1.read_bytes(), e2.read_bytes())
+

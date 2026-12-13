@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import nullcontext
-from dataclasses import replace
 import re
 import tempfile
 from typing import Any
@@ -14,6 +13,7 @@ from datautil.common.index import DiskIndex
 from datautil.common.io import container_for, iter_raw, output_writer
 from datautil.conversation.analysis import _ROLES, _histogram, analyze_record
 from datautil.conversation.formats import ADAPTERS, detect_record, validate_record
+from datautil.conversation.model import DatasetRecord
 from datautil.conversation.repetition import (
     evaluate_repetition_reasons,
     inspect_conversation_repetition,
@@ -143,9 +143,15 @@ def check_dataset(
                             "ambiguous_format", f"Matches {selected}", location
                         )
                     selected = selected[0]
-                record = replace(
-                    ADAPTERS[selected].parse(raw, location), source_format=selected
-                )
+                record = ADAPTERS[selected].parse(raw, location)
+                if record.source_format != selected:
+                    record = DatasetRecord(
+                        record.record_id,
+                        record.conversation,
+                        record.source_location,
+                        record.metadata,
+                        selected,
+                    )
                 validate_record(record)
                 if not index.add_unique(record.record_id, location):
                     raise DataError(
@@ -174,7 +180,9 @@ def check_dataset(
                 row = analyze_record(record)
                 messages_total += row["message_count"]
                 content_chars_total += row["content_chars"]
-                roles.update(row["role_counts"])
+                for r_key, r_cnt in row["role_counts"].items():
+                    if r_cnt:
+                        roles[r_key] += r_cnt
                 message_lengths[row["message_count"]] += 1
                 content_lengths[row["content_chars"]] += 1
                 thinking_lengths[row["thinking_chars"]] += 1
@@ -186,14 +194,20 @@ def check_dataset(
                 malformed += row["malformed_thinking_messages"]
                 source_counts[row["thinking_source"]] += 1
                 max_chain_histogram[row["max_tool_chain_length"]] += 1
-                chain_histogram.update(row["tool_chain_lengths"])
+                if row["tool_chain_lengths"]:
+                    chain_histogram.update(row["tool_chain_lengths"])
                 if writer is not None and not want_repetition:
                     writer.write(row)
 
             if want_repetition:
                 for message in record.conversation.messages:
                     if message.role == "assistant" and message.content:
-                        clean_visible = _THINK_BLOCK.sub("", message.content)
+                        content = message.content
+                        clean_visible = (
+                            _THINK_BLOCK.sub("", content)
+                            if "<think>" in content
+                            else content
+                        )
                         prefix = " ".join(clean_visible.split())[:_PREFIX_LEN]
                         if len(prefix) >= 12 and (
                             prefix in prefix_counts

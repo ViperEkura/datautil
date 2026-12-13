@@ -83,7 +83,16 @@ def _update_worst(
         current["has_unclosed_code_fence"] = True
 
 
-def inspect_conversation_repetition(record: DatasetRecord) -> ConversationRepetition:
+def inspect_conversation_repetition(
+    record: DatasetRecord,
+    *,
+    include_lines: bool = True,
+    include_ngrams: bool = True,
+    include_tail_ngrams: bool = True,
+    include_compression: bool = True,
+    include_trailing_loop: bool = True,
+    include_code_fence: bool = True,
+) -> ConversationRepetition:
     """Measure intra-sample repetition across assistant content, thinking, and tool calls."""
     state: dict[str, Any] = {
         "max_dup_line_ratio": 0.0,
@@ -109,23 +118,36 @@ def inspect_conversation_repetition(record: DatasetRecord) -> ConversationRepeti
     max_repeated_tool_calls = 0
     last_tool_sig: tuple[str, str] | None = None
     consecutive_tool_repeats = 0
+    need_text_metrics = (
+        include_lines
+        or include_ngrams
+        or include_tail_ngrams
+        or include_compression
+        or include_trailing_loop
+        or include_code_fence
+    )
 
     for message in record.conversation.messages:
-        if message.role == "user":
+        role = message.role
+        if role == "user":
             last_tool_sig = None
             consecutive_tool_repeats = 0
             continue
-        if message.role != "assistant":
+        if role != "assistant":
             continue
 
         assistant_messages += 1
-        assistant_chars += len(message.content)
+        content = message.content
+        assistant_chars += len(content)
 
-        blocks = _THINK_BLOCK.findall(message.content)
-        if message.content.count("<think>") != len(blocks) or message.content.count(
-            "</think>"
-        ) != len(blocks):
-            malformed_thinking = True
+        if "<think>" in content or "</think>" in content:
+            blocks = _THINK_BLOCK.findall(content)
+            if content.count("<think>") != len(blocks) or content.count(
+                "</think>"
+            ) != len(blocks):
+                malformed_thinking = True
+        else:
+            blocks = ()
 
         thinking_text = (
             message.thinking
@@ -134,13 +156,43 @@ def inspect_conversation_repetition(record: DatasetRecord) -> ConversationRepeti
         )
         if thinking_text:
             thinking_chars += len(thinking_text)
-            _update_worst(state, measure_text_repetition(thinking_text), "thinking")
+            if need_text_metrics:
+                _update_worst(
+                    state,
+                    measure_text_repetition(
+                        thinking_text,
+                        include_lines=include_lines,
+                        include_counts=False,
+                        include_ngrams=include_ngrams,
+                        include_tail_ngrams=include_tail_ngrams,
+                        include_top_ngram=False,
+                        include_compression=include_compression,
+                        include_trailing_loop=include_trailing_loop,
+                        include_code_fence=include_code_fence,
+                    ),
+                    "thinking",
+                )
 
-        visible_text = (
-            _THINK_BLOCK.sub("", message.content).strip() if blocks else message.content
-        )
-        if visible_text:
-            _update_worst(state, measure_text_repetition(visible_text), "content")
+        if need_text_metrics:
+            visible_text = (
+                _THINK_BLOCK.sub("", content).strip() if blocks else content
+            )
+            if visible_text:
+                _update_worst(
+                    state,
+                    measure_text_repetition(
+                        visible_text,
+                        include_lines=include_lines,
+                        include_counts=False,
+                        include_ngrams=include_ngrams,
+                        include_tail_ngrams=include_tail_ngrams,
+                        include_top_ngram=False,
+                        include_compression=include_compression,
+                        include_trailing_loop=include_trailing_loop,
+                        include_code_fence=include_code_fence,
+                    ),
+                    "content",
+                )
 
         if message.tool_calls:
             for call in message.tool_calls:

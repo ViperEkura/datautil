@@ -21,6 +21,8 @@ from datautil.conversation.text import _text
 
 _TOKEN_CACHE_MAX_ITEMS = 16384
 _TOKEN_CACHE_MAX_SHINGLES = 1_500_000
+_EXACT_CACHE_MAX_ITEMS = 100_000
+_EXACT_CACHE_MAX_BYTES = 32 * 1024 * 1024
 
 
 def _normalize(value: str) -> str:
@@ -28,10 +30,10 @@ def _normalize(value: str) -> str:
 
 
 def _shingles(normalized: str, width: int = 5) -> set[str]:
-    return {
-        normalized[index : index + width]
-        for index in range(max(1, len(normalized) - width + 1))
-    }
+    n = len(normalized)
+    if n <= width:
+        return {normalized}
+    return {normalized[index : index + width] for index in range(n - width + 1)}
 
 
 def dedup_scan(
@@ -69,48 +71,94 @@ def dedup_scan(
         return index
 
     with tempfile.TemporaryDirectory(prefix="datautil-dedup-") as directory:
-        connection = sqlite3.connect(str(Path(directory) / "candidates.sqlite3"))
-        try:
-            connection.execute("PRAGMA journal_mode=OFF")
-            connection.execute("PRAGMA synchronous=OFF")
-            connection.execute("PRAGMA temp_store=MEMORY")
-            connection.execute("PRAGMA locking_mode=EXCLUSIVE")
-            connection.execute("PRAGMA cache_size=-32768")
-            connection.execute(
-                "CREATE TABLE representatives (position INTEGER PRIMARY KEY, digest BLOB NOT NULL, normalized TEXT NOT NULL, tokens TEXT)"
-            )
-            connection.execute(
-                "CREATE INDEX representatives_digest ON representatives (digest)"
-            )
-            if lsh is None:
-                connection.execute(
-                    "CREATE INDEX representatives_tokens ON representatives (tokens)"
-                )
+        connection: sqlite3.Connection | None = None
+        exact_mem: dict[bytes, list[tuple[int, str]]] | None = {}
+        exact_mem_count = 0
+        exact_mem_bytes = 0
+        token_key_mem: dict[str, int] | None = {} if lsh is None else None
 
+        def ensure_db() -> sqlite3.Connection:
+            nonlocal connection
+            if connection is None:
+                connection = sqlite3.connect(
+                    str(Path(directory) / "candidates.sqlite3")
+                )
+                connection.execute("PRAGMA journal_mode=OFF")
+                connection.execute("PRAGMA synchronous=OFF")
+                connection.execute("PRAGMA temp_store=MEMORY")
+                connection.execute("PRAGMA locking_mode=EXCLUSIVE")
+                connection.execute("PRAGMA cache_size=-32768")
+                connection.execute(
+                    "CREATE TABLE representatives (position INTEGER PRIMARY KEY, digest BLOB NOT NULL, normalized TEXT NOT NULL, tokens TEXT)"
+                )
+                connection.execute(
+                    "CREATE INDEX representatives_digest ON representatives (digest)"
+                )
+                if lsh is None:
+                    connection.execute(
+                        "CREATE INDEX representatives_tokens ON representatives (tokens)"
+                    )
+                connection.execute(
+                    "CREATE TABLE spilled_tokens (position INTEGER PRIMARY KEY, tokens TEXT NOT NULL)"
+                )
+            return connection
+
+        def spill_exact_mem() -> None:
+            nonlocal exact_mem, exact_mem_count, exact_mem_bytes, token_key_mem
+            if exact_mem is None:
+                return
+            conn = ensure_db()
+            rows: list[tuple[int, bytes, str, str | None]] = []
+            if token_key_mem is not None:
+                pos_to_tk = {pos: tk for tk, pos in token_key_mem.items()}
+                for digest_key, entries in exact_mem.items():
+                    for pos, norm_val in entries:
+                        rows.append((pos, digest_key, norm_val, pos_to_tk.get(pos)))
+                token_key_mem = None
+            else:
+                for digest_key, entries in exact_mem.items():
+                    for pos, norm_val in entries:
+                        rows.append((pos, digest_key, norm_val, None))
+            if rows:
+                conn.executemany(
+                    "INSERT INTO representatives VALUES (?, ?, ?, ?)", rows
+                )
+            exact_mem = None
+            exact_mem_count = 0
+            exact_mem_bytes = 0
+
+        try:
             token_cache: OrderedDict[int, frozenset[str]] = OrderedDict()
             cached_shingles = 0
             spilled: set[int] = set()
 
-            def cache_put(position: int, token_set: frozenset[str], *, already_stored: bool = False) -> None:
+            def cache_put(
+                position: int,
+                token_set: frozenset[str],
+                *,
+                already_stored: bool = False,
+            ) -> None:
                 nonlocal cached_shingles
                 token_cache[position] = token_set
                 token_cache.move_to_end(position)
                 cached_shingles += len(token_set)
                 while len(token_cache) > _TOKEN_CACHE_MAX_ITEMS or (
-                    cached_shingles > _TOKEN_CACHE_MAX_SHINGLES and len(token_cache) > 1
+                    cached_shingles > _TOKEN_CACHE_MAX_SHINGLES
+                    and len(token_cache) > 1
                 ):
                     evicted_pos, evicted_tokens = token_cache.popitem(last=False)
                     cached_shingles -= len(evicted_tokens)
                     if evicted_pos not in spilled:
-                        connection.execute(
-                            "UPDATE representatives SET tokens=? WHERE position=?",
+                        conn = ensure_db()
+                        conn.execute(
+                            "INSERT OR REPLACE INTO spilled_tokens VALUES (?, ?)",
                             (
+                                evicted_pos,
                                 json.dumps(
                                     sorted(evicted_tokens),
                                     ensure_ascii=False,
                                     separators=(",", ":"),
                                 ),
-                                evicted_pos,
                             ),
                         )
                         spilled.add(evicted_pos)
@@ -122,8 +170,8 @@ def dedup_scan(
                 if cached is not None:
                     token_cache.move_to_end(position)
                     return cached
-                raw_tokens = connection.execute(
-                    "SELECT tokens FROM representatives WHERE position=?",
+                raw_tokens = ensure_db().execute(
+                    "SELECT tokens FROM spilled_tokens WHERE position=?",
                     (position,),
                 ).fetchone()[0]
                 loaded = frozenset(json.loads(raw_tokens))
@@ -139,12 +187,22 @@ def dedup_scan(
                     continue
                 value = _normalize(raw_text)
                 digest = hashlib.sha256(value.encode("utf-8")).digest()
-                found = connection.execute(
-                    "SELECT position FROM representatives WHERE digest=? AND normalized=? LIMIT 1",
-                    (digest, value),
-                ).fetchone()
-                if found is not None:
-                    representative = found[0]
+                representative: int | None = None
+                if exact_mem is not None:
+                    bucket = exact_mem.get(digest)
+                    if bucket is not None:
+                        for pos, norm_val in bucket:
+                            if norm_val == value:
+                                representative = pos
+                                break
+                else:
+                    found = ensure_db().execute(
+                        "SELECT position FROM representatives WHERE digest=? AND normalized=? LIMIT 1",
+                        (digest, value),
+                    ).fetchone()
+                    if found is not None:
+                        representative = found[0]
+                if representative is not None:
                     parent[root(index)] = root(representative)
                     matches[(representative, index)] = (1.0, "exact")
                     continue
@@ -153,24 +211,40 @@ def dedup_scan(
                     token_key = json.dumps(
                         sorted(tokens), ensure_ascii=False, separators=(",", ":")
                     )
-                    found = connection.execute(
-                        "SELECT position FROM representatives WHERE tokens=? LIMIT 1",
-                        (token_key,),
-                    ).fetchone()
-                    if found is not None:
-                        other = found[0]
-                        parent[root(index)] = root(other)
-                        matches[(other, index)] = (1.0, "near")
-                    connection.execute(
-                        "INSERT INTO representatives VALUES (?, ?, ?, ?)",
-                        (index, digest, value, token_key),
-                    )
+                    if exact_mem is not None and token_key_mem is not None:
+                        other = token_key_mem.get(token_key)
+                        if other is not None:
+                            parent[root(index)] = root(other)
+                            matches[(other, index)] = (1.0, "near")
+                        else:
+                            token_key_mem[token_key] = index
+                        exact_mem.setdefault(digest, []).append((index, value))
+                        exact_mem_count += 1
+                        exact_mem_bytes += len(value) + len(token_key)
+                        if (
+                            exact_mem_count >= _EXACT_CACHE_MAX_ITEMS
+                            or exact_mem_bytes >= _EXACT_CACHE_MAX_BYTES
+                        ):
+                            spill_exact_mem()
+                    else:
+                        conn = ensure_db()
+                        found = conn.execute(
+                            "SELECT position FROM representatives WHERE tokens=? LIMIT 1",
+                            (token_key,),
+                        ).fetchone()
+                        if found is not None:
+                            other = found[0]
+                            parent[root(index)] = root(other)
+                            matches[(other, index)] = (1.0, "near")
+                        conn.execute(
+                            "INSERT INTO representatives VALUES (?, ?, ?, ?)",
+                            (index, digest, value, token_key),
+                        )
                 else:
-                    token_frozen = frozenset(tokens)
-                    signature = encoder.compute(token_frozen)
+                    signature = encoder.compute(tokens)
                     candidates = sorted(lsh.query(signature))
                     candidate_count += len(candidates)
-                    n_tokens = len(token_frozen)
+                    n_tokens = len(tokens)
                     has_spilled = bool(spilled)
                     for other in candidates:
                         candidate_tokens = (
@@ -185,20 +259,31 @@ def dedup_scan(
                             hi = n_other if n_tokens < n_other else n_tokens
                             if hi and (lo / hi) < threshold:
                                 continue
-                            inter = len(token_frozen & candidate_tokens)
+                            inter = len(tokens & candidate_tokens)
                             union = n_tokens + n_other - inter
                             score = inter / union if union else 1.0
                         if score >= threshold:
                             parent[root(index)] = root(other)
                             matches[(other, index)] = (round(score, 4), "near")
                     lsh.insert(index, signature)
-                    connection.execute(
-                        "INSERT INTO representatives VALUES (?, ?, ?, NULL)",
-                        (index, digest, value),
-                    )
-                    cache_put(index, token_frozen)
+                    if exact_mem is not None:
+                        exact_mem.setdefault(digest, []).append((index, value))
+                        exact_mem_count += 1
+                        exact_mem_bytes += len(value)
+                        if (
+                            exact_mem_count >= _EXACT_CACHE_MAX_ITEMS
+                            or exact_mem_bytes >= _EXACT_CACHE_MAX_BYTES
+                        ):
+                            spill_exact_mem()
+                    else:
+                        ensure_db().execute(
+                            "INSERT INTO representatives VALUES (?, ?, ?, NULL)",
+                            (index, digest, value),
+                        )
+                    cache_put(index, tokens)
         finally:
-            connection.close()
+            if connection is not None:
+                connection.close()
     groups: dict[int, list[int]] = defaultdict(list)
     matched_indexes = {index for pair in matches for index in pair}
     for index in sorted(matched_indexes):
@@ -424,7 +509,7 @@ def dedup_file(
     scope: str = "conversation",
     groups_output: str | None = None,
 ) -> dict[str, Any]:
-    """Scan duplicate groups and immediately write deduplicated records."""
+    """Scan duplicate groups and immediately write deduplicated records in two passes."""
     scan_stats: dict[str, Any] = {}
     with (
         replayable_input(path) as replay,
@@ -441,19 +526,55 @@ def dedup_file(
             )
         finally:
             index.close()
-        groups_path = groups_output or str(Path(directory) / "groups.jsonl")
-        with output_writer(groups_path, "jsonl") as writer:
-            for group in groups:
-                writer.write(group)
-        apply_stats = dedup_apply_file(
-            replay, groups_path, output, source, location_alias=path
-        )
+        if groups_output:
+            with output_writer(groups_output, "jsonl") as writer:
+                for group in groups:
+                    writer.write(group)
+
+        removed_ids: set[str] = set()
+        decisions: list[dict[str, str]] = []
+        decision_count = 0
+        for group in groups:
+            ids = group["record_ids"]
+            kept = ids[0]
+            for item in ids[1:]:
+                removed_ids.add(item)
+                decision_count += 1
+                if decision_count <= 1000:
+                    decisions.append({"removed": item, "kept": kept})
+
+        total = scan_stats["record_count"]
+        adapter = ADAPTERS[source]
+        written = 0
+        seen = 0
+        with output_writer(
+            output,
+            container_for(output, "auto", getattr(adapter, "storage_hint", None)),
+        ) as writer:
+            for seen, record in enumerate(
+                read_records(
+                    replay, source, check_duplicate_ids=False, location_alias=path
+                ),
+                1,
+            ):
+                if record.record_id not in removed_ids:
+                    writer.write(adapter.serialize(record))
+                    written += 1
+            if seen != total:
+                raise DataError(
+                    "input_changed",
+                    "Input changed between selection and output passes",
+                )
     summary: dict[str, Any] = {
         "group_count": len(groups),
         "threshold": threshold,
         "output": output,
         **scan_stats,
-        **apply_stats,
+        "written_count": written,
+        "removed_count": total - written,
+        "decision_count": decision_count,
+        "decisions": decisions,
+        "decisions_truncated": decision_count > len(decisions),
     }
     if groups_output:
         summary["groups_output"] = groups_output

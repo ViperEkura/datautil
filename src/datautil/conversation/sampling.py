@@ -71,15 +71,22 @@ def split_records(
 
 
 class GroupIndex(DiskIndex):
-    def __init__(self, directory: str) -> None:
-        super().__init__(directory)
+    def __init__(self, directory: str, *, memory_limit: int = 200_000) -> None:
+        super().__init__(directory, memory_limit=memory_limit)
         self._parent: dict[str, str] = {}
+        self._split_tables_ready = False
+
+    def ensure_split_tables(self) -> None:
+        if self._split_tables_ready:
+            return
+        self.flush_to_disk()
         self.conn.execute(
             "CREATE TABLE parent (id TEXT PRIMARY KEY, parent TEXT NOT NULL)"
         )
         self.conn.execute(
             "CREATE TABLE records (position INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, component TEXT NOT NULL)"
         )
+        self._split_tables_ready = True
 
     def find(self, item: str) -> str:
         parent = self._parent
@@ -123,6 +130,15 @@ class GroupIndex(DiskIndex):
     def check_group_ids(self) -> None:
         if not self._parent:
             return
+        if self._seen is not None:
+            seen = self._seen
+            for item in self._parent:
+                if item not in seen:
+                    raise DataError(
+                        "invalid_groups", f"Group references unknown record {item!r}"
+                    )
+            return
+        self.ensure_split_tables()
         self.conn.executemany(
             "INSERT INTO parent VALUES (?, ?)", self._parent.items()
         )
@@ -163,18 +179,21 @@ def sample_file(
         )
         seen = 0
         adapter = ADAPTERS[source]
+        input_container = container_for(
+            replay, "auto", getattr(adapter, "storage_hint", None)
+        )
         with output_writer(
             output,
             container_for(output, "auto", getattr(adapter, "storage_hint", None)),
         ) as writer:
-            for seen, record in enumerate(
-                read_records(
-                    replay, source, check_duplicate_ids=False, location_alias=path
-                ),
+            for seen, (location, raw) in enumerate(
+                iter_raw(replay, input_container),
                 1,
             ):
                 if selected is None or seen - 1 in selected:
-                    writer.write(adapter.serialize(record))
+                    if path == "-" and location.startswith(replay):
+                        location = path + location[len(replay) :]
+                    writer.write(adapter.serialize(adapter.parse(raw, location)))
             if seen != total:
                 raise DataError(
                     "input_changed", "Input changed between selection and output passes"
@@ -205,86 +224,169 @@ def split_file(
             if groups_path:
                 index.load_groups(groups_path)
             total = 0
+            mem_records: list[tuple[int, str, str]] | None = []
             rec_batch: list[tuple[int, str, str]] = []
+            mem_limit = index._memory_limit
             for total, record in enumerate(
                 read_records(replay, source, id_index=index, location_alias=path), 1
             ):
-                rec_batch.append(
-                    (total, record.record_id, index.component(record.record_id))
-                )
-                if len(rec_batch) >= 4096:
-                    index.conn.executemany(
-                        "INSERT INTO records VALUES (?, ?, ?)", rec_batch
-                    )
-                    rec_batch.clear()
+                entry = (total, record.record_id, index.component(record.record_id))
+                if mem_records is not None:
+                    mem_records.append(entry)
+                    if len(mem_records) >= mem_limit:
+                        index.ensure_split_tables()
+                        index.conn.executemany(
+                            "INSERT INTO records VALUES (?, ?, ?)", mem_records
+                        )
+                        mem_records = None
+                else:
+                    rec_batch.append(entry)
+                    if len(rec_batch) >= 4096:
+                        index.conn.executemany(
+                            "INSERT INTO records VALUES (?, ?, ?)", rec_batch
+                        )
+                        rec_batch.clear()
             if rec_batch:
                 index.conn.executemany(
                     "INSERT INTO records VALUES (?, ?, ?)", rec_batch
                 )
                 rec_batch.clear()
             index.check_group_ids()
-            index.conn.execute(
-                "CREATE TABLE components (id TEXT PRIMARY KEY, first_position INTEGER, size INTEGER, score BLOB)"
-            )
-            index.conn.create_function(
-                "selection_score",
-                1,
-                lambda position: hashlib.blake2b(
-                    f"{seed}:{position}".encode(), digest_size=16
-                ).digest(),
-            )
-            index.conn.execute(
-                "INSERT INTO components SELECT component, MIN(position), COUNT(*), selection_score(MIN(position)) FROM records GROUP BY component"
-            )
-            index.conn.execute("CREATE TABLE selected (id TEXT PRIMARY KEY)")
+
             target = max(1, min(total - 1, round(total * ratio))) if total >= 2 else 0
-            selected_count = 0
-            selected_batch: list[tuple[str]] = []
-            for component, size in index.conn.execute(
-                "SELECT id, size FROM components ORDER BY score, first_position"
-            ):
-                if selected_count < target and abs(
-                    selected_count + size - target
-                ) <= abs(selected_count - target):
-                    selected_batch.append((component,))
-                    selected_count += size
-            if selected_batch:
-                index.conn.executemany(
-                    "INSERT INTO selected VALUES (?)", selected_batch
-                )
             train_count = test_count = 0
             adapter = ADAPTERS[source]
-            cursor = index.conn.execute(
-                "SELECT r.position, r.id, (s.id IS NOT NULL) "
-                "FROM records r LEFT JOIN selected s ON s.id = r.component "
-                "ORDER BY r.position"
-            )
-            with ExitStack() as stack:
-                hint = getattr(adapter, "storage_hint", None)
-                train = stack.enter_context(
-                    output_writer(train_path, container_for(train_path, "auto", hint))
-                )
-                test = stack.enter_context(
-                    output_writer(test_path, container_for(test_path, "auto", hint))
-                )
-                for position, record in enumerate(
-                    read_records(
-                        replay, source, check_duplicate_ids=False, location_alias=path
-                    ),
-                    1,
-                ):
-                    row = cursor.fetchone()
-                    if row is None or row[0] != position or row[1] != record.record_id:
-                        raise DataError(
-                            "input_changed",
-                            "Input changed between selection and output passes",
-                        )
-                    if row[2]:
-                        test.write(adapter.serialize(record))
-                        test_count += 1
+
+            if mem_records is not None:
+                comp_info: dict[str, list[int]] = {}
+                for pos, _rid, comp in mem_records:
+                    item = comp_info.get(comp)
+                    if item is None:
+                        comp_info[comp] = [pos, 1]
                     else:
-                        train.write(adapter.serialize(record))
-                        train_count += 1
+                        item[1] += 1
+                blake2b = hashlib.blake2b
+                prefix = f"{seed}:"
+                ranked = [
+                    (
+                        blake2b(f"{prefix}{first_pos}".encode(), digest_size=16).digest(),
+                        first_pos,
+                        comp,
+                        size,
+                    )
+                    for comp, (first_pos, size) in comp_info.items()
+                ]
+                ranked.sort()
+                selected_comps: set[str] = set()
+                selected_count = 0
+                for _score, _first_pos, comp, size in ranked:
+                    if selected_count < target and abs(
+                        selected_count + size - target
+                    ) <= abs(selected_count - target):
+                        selected_comps.add(comp)
+                        selected_count += size
+
+                with ExitStack() as stack:
+                    hint = getattr(adapter, "storage_hint", None)
+                    train = stack.enter_context(
+                        output_writer(
+                            train_path, container_for(train_path, "auto", hint)
+                        )
+                    )
+                    test = stack.enter_context(
+                        output_writer(test_path, container_for(test_path, "auto", hint))
+                    )
+                    for position, record in enumerate(
+                        read_records(
+                            replay,
+                            source,
+                            check_duplicate_ids=False,
+                            location_alias=path,
+                        ),
+                        1,
+                    ):
+                        if position > total:
+                            raise DataError(
+                                "input_changed",
+                                "Input changed between selection and output passes",
+                            )
+                        exp_pos, exp_id, comp = mem_records[position - 1]
+                        if exp_pos != position or exp_id != record.record_id:
+                            raise DataError(
+                                "input_changed",
+                                "Input changed between selection and output passes",
+                            )
+                        if comp in selected_comps:
+                            test.write(adapter.serialize(record))
+                            test_count += 1
+                        else:
+                            train.write(adapter.serialize(record))
+                            train_count += 1
+            else:
+                index.conn.execute(
+                    "CREATE TABLE components (id TEXT PRIMARY KEY, first_position INTEGER, size INTEGER, score BLOB)"
+                )
+                index.conn.create_function(
+                    "selection_score",
+                    1,
+                    lambda position: hashlib.blake2b(
+                        f"{seed}:{position}".encode(), digest_size=16
+                    ).digest(),
+                )
+                index.conn.execute(
+                    "INSERT INTO components SELECT component, MIN(position), COUNT(*), selection_score(MIN(position)) FROM records GROUP BY component"
+                )
+                index.conn.execute("CREATE TABLE selected (id TEXT PRIMARY KEY)")
+                selected_count = 0
+                selected_batch: list[tuple[str]] = []
+                for component, size in index.conn.execute(
+                    "SELECT id, size FROM components ORDER BY score, first_position"
+                ):
+                    if selected_count < target and abs(
+                        selected_count + size - target
+                    ) <= abs(selected_count - target):
+                        selected_batch.append((component,))
+                        selected_count += size
+                if selected_batch:
+                    index.conn.executemany(
+                        "INSERT INTO selected VALUES (?)", selected_batch
+                    )
+                cursor = index.conn.execute(
+                    "SELECT r.position, r.id, (s.id IS NOT NULL) "
+                    "FROM records r LEFT JOIN selected s ON s.id = r.component "
+                    "ORDER BY r.position"
+                )
+                with ExitStack() as stack:
+                    hint = getattr(adapter, "storage_hint", None)
+                    train = stack.enter_context(
+                        output_writer(
+                            train_path, container_for(train_path, "auto", hint)
+                        )
+                    )
+                    test = stack.enter_context(
+                        output_writer(test_path, container_for(test_path, "auto", hint))
+                    )
+                    for position, record in enumerate(
+                        read_records(
+                            replay,
+                            source,
+                            check_duplicate_ids=False,
+                            location_alias=path,
+                        ),
+                        1,
+                    ):
+                        row = cursor.fetchone()
+                        if row is None or row[0] != position or row[1] != record.record_id:
+                            raise DataError(
+                                "input_changed",
+                                "Input changed between selection and output passes",
+                            )
+                        if row[2]:
+                            test.write(adapter.serialize(record))
+                            test_count += 1
+                        else:
+                            train.write(adapter.serialize(record))
+                            train_count += 1
             if train_count + test_count != total:
                 raise DataError(
                     "input_changed", "Input changed between selection and output passes"

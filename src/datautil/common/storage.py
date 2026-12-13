@@ -103,7 +103,7 @@ class TextStorageBackend:
             if self.name == "jsonl":
                 loads = json.loads
                 for number, line in enumerate(stream, 1):
-                    if not line.strip():
+                    if line[0] != "{" and not line.strip():
                         continue
                     try:
                         value = loads(line)

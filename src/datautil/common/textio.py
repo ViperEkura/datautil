@@ -109,29 +109,36 @@ def _iter_json_array(stream: TextIO) -> Iterator[tuple[int, Any]]:
         raise DataError("invalid_json", "Expected ',' or ']'", f"record {index + 1}")
 
 
+_COMPACT_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=False, separators=(",", ":")
+).encode
+
+
 class RecordWriter:
     def __init__(self, stream: TextIO, container: str) -> None:
         self.stream = stream
         self.container = container
         self.count = 0
+        self._encode = _COMPACT_JSON_ENCODE
+        self._write = stream.write
         if container == "json":
             stream.write("[\n")
 
     def write(self, value: Any) -> None:
         try:
-            encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            encoded = self._encode(value)
         except (TypeError, ValueError) as exc:
             raise DataError(
                 "unsupported_storage_value", str(exc), f"record {self.count + 1}"
             ) from exc
         if self.container == "json":
             if self.count:
-                self.stream.write(",\n")
-            self.stream.write(encoded)
+                self._write(",\n")
+            self._write(encoded)
         else:
-            self.stream.write(encoded + "\n")
+            self._write(encoded + "\n")
         self.count += 1
 
     def finish(self) -> None:
         if self.container == "json":
-            self.stream.write("\n]\n")
+            self._write("\n]\n")

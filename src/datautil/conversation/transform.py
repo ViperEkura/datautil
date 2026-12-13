@@ -13,7 +13,7 @@ from datautil.common.errors import DataError
 from datautil.common.index import DiskIndex
 from datautil.common.io import container_for, iter_raw, output_writer
 from datautil.conversation.formats import ADAPTERS, validate_record
-from datautil.conversation.model import Conversation, DatasetRecord
+from datautil.conversation.model import Conversation, DatasetRecord, Message
 from datautil.conversation.reader import (
     replayable_input,
     source_format as resolve_source_format,
@@ -221,7 +221,26 @@ def validate_rules(document: Any, source: str = "rules") -> list[dict[str, Any]]
     return rules
 
 
-def _keep(record: DatasetRecord, conditions: dict[str, Any]) -> bool:
+def _repetition_flags(condition_keys: set[str]) -> dict[str, bool]:
+    return {
+        "include_lines": bool(
+            condition_keys & {"max_dup_line_ratio", "max_dup_paragraph_ratio"}
+        ),
+        "include_ngrams": "max_dup_ngram_ratio" in condition_keys,
+        "include_tail_ngrams": "max_tail_dup_ngram_ratio" in condition_keys,
+        "include_compression": "min_compression_ratio" in condition_keys,
+        "include_trailing_loop": "no_trailing_loop" in condition_keys,
+        "include_code_fence": "no_unclosed_code_fence" in condition_keys,
+    }
+
+
+def _keep(
+    record: DatasetRecord,
+    conditions: dict[str, Any],
+    *,
+    cached_rep: Any = None,
+    rep_flags: dict[str, bool] | None = None,
+) -> tuple[bool, Any]:
     messages = record.conversation.messages
     count = len(messages)
     chars = sum(len(message.content) for message in messages)
@@ -237,71 +256,117 @@ def _keep(record: DatasetRecord, conditions: dict[str, Any]) -> bool:
         )
     )
     if not basic_ok:
-        return False
+        return False, cached_rep
     if not (conditions.keys() & _REPETITION_FILTER_KEYS):
-        return True
-    rep = inspect_conversation_repetition(record)
+        return True, cached_rep
+    rep = cached_rep
+    if rep is None:
+        flags = (
+            rep_flags
+            if rep_flags is not None
+            else _repetition_flags(set(conditions.keys()))
+        )
+        rep = inspect_conversation_repetition(record, **flags)
+    if conditions.get("no_malformed_thinking") and rep.malformed_thinking:
+        return False, rep
+    if conditions.get("no_unclosed_code_fence") and rep.has_unclosed_code_fence:
+        return False, rep
+    if conditions.get("no_trailing_loop") and rep.has_trailing_loop:
+        return False, rep
+    if (
+        "max_repeated_tool_calls" in conditions
+        and rep.max_repeated_tool_calls > conditions["max_repeated_tool_calls"]
+    ):
+        return False, rep
+    if (
+        "max_assistant_chars" in conditions
+        and rep.assistant_chars > conditions["max_assistant_chars"]
+    ):
+        return False, rep
+    if (
+        "max_thinking_chars" in conditions
+        and rep.thinking_chars > conditions["max_thinking_chars"]
+    ):
+        return False, rep
     if (
         "max_dup_line_ratio" in conditions
         and rep.max_dup_line_ratio > conditions["max_dup_line_ratio"]
     ):
-        return False
+        return False, rep
     if (
         "max_dup_paragraph_ratio" in conditions
         and rep.max_dup_paragraph_ratio > conditions["max_dup_paragraph_ratio"]
     ):
-        return False
+        return False, rep
     if (
         "max_dup_ngram_ratio" in conditions
         and rep.max_dup_ngram_ratio > conditions["max_dup_ngram_ratio"]
     ):
-        return False
+        return False, rep
     if (
         "max_tail_dup_ngram_ratio" in conditions
         and rep.max_tail_dup_ngram_ratio > conditions["max_tail_dup_ngram_ratio"]
     ):
-        return False
+        return False, rep
     if (
         "min_compression_ratio" in conditions
         and rep.min_compression_ratio is not None
         and rep.min_compression_ratio < conditions["min_compression_ratio"]
     ):
-        return False
-    if conditions.get("no_trailing_loop") and rep.has_trailing_loop:
-        return False
-    if conditions.get("no_malformed_thinking") and rep.malformed_thinking:
-        return False
-    if conditions.get("no_unclosed_code_fence") and rep.has_unclosed_code_fence:
-        return False
-    if (
-        "max_repeated_tool_calls" in conditions
-        and rep.max_repeated_tool_calls > conditions["max_repeated_tool_calls"]
-    ):
-        return False
-    if (
-        "max_assistant_chars" in conditions
-        and rep.assistant_chars > conditions["max_assistant_chars"]
-    ):
-        return False
-    if (
-        "max_thinking_chars" in conditions
-        and rep.thinking_chars > conditions["max_thinking_chars"]
-    ):
-        return False
-    return True
+        return False, rep
+    return True, rep
+
+
+def _compute_run_rep_flags(rules: list[dict[str, Any]]) -> list[dict[str, bool] | None]:
+    """Precompute union of repetition flags across contiguous keep_if runs."""
+    result: list[dict[str, bool] | None] = [None] * len(rules)
+    i = 0
+    n = len(rules)
+    while i < n:
+        if rules[i]["op"] != "keep_if":
+            i += 1
+            continue
+        j = i
+        keys: set[str] = set()
+        while j < n and rules[j]["op"] == "keep_if":
+            keys.update(rules[j]["conditions"].keys())
+            j += 1
+        if keys & _REPETITION_FILTER_KEYS:
+            flags = _repetition_flags(keys)
+            for k in range(i, j):
+                result[k] = flags
+        i = j
+    return result
 
 
 def apply_rules(
-    record: DatasetRecord, rules: list[dict[str, Any]]
+    record: DatasetRecord,
+    rules: list[dict[str, Any]],
+    *,
+    _rep_flags_by_rule: list[dict[str, bool] | None] | None = None,
 ) -> tuple[DatasetRecord | None, int | None]:
     current = record
+    cached_rep: Any = None
+    run_flags = (
+        _rep_flags_by_rule
+        if _rep_flags_by_rule is not None
+        else _compute_run_rep_flags(rules)
+    )
     for index, rule in enumerate(rules):
         operation = rule["op"]
         if operation == "keep_if":
-            if not _keep(current, rule["conditions"]):
+            keep, cached_rep = _keep(
+                current,
+                rule["conditions"],
+                cached_rep=cached_rep,
+                rep_flags=run_flags[index],
+            )
+            if not keep:
                 return None, index
             continue
         messages = []
+        changed = False
+        allowed_roles = rule.get("roles")
         for message in current.conversation.messages:
             if operation == "drop_empty_messages":
                 if (
@@ -309,20 +374,43 @@ def apply_rules(
                     and not message.tool_calls
                     and not message.thinking
                 ):
+                    changed = True
                     continue
                 messages.append(message)
                 continue
-            if "roles" in rule and message.role not in rule["roles"]:
+            if allowed_roles is not None and message.role not in allowed_roles:
                 messages.append(message)
                 continue
+            old_content = message.content
             if operation == "trim_content":
-                content = message.content.strip()
+                content = old_content.strip()
             elif operation == "collapse_whitespace":
-                content = " ".join(message.content.split())
+                content = " ".join(old_content.split())
             else:
-                content = message.content.replace(rule["old"], rule["new"])
-            messages.append(replace(message, content=content))
-        current = replace(current, conversation=Conversation(tuple(messages)))
+                content = old_content.replace(rule["old"], rule["new"])
+            if content != old_content:
+                changed = True
+                messages.append(
+                    Message(
+                        message.role,
+                        content,
+                        message.tool_calls,
+                        message.tool_call_id,
+                        message.name,
+                        message.thinking,
+                    )
+                )
+            else:
+                messages.append(message)
+        if changed:
+            cached_rep = None
+            current = DatasetRecord(
+                current.record_id,
+                Conversation(tuple(messages)),
+                current.source_location,
+                current.metadata,
+                current.source_format,
+            )
     return current, None
 
 
@@ -347,6 +435,7 @@ def transform_dataset(
         )
         read_count = written_count = 0
         dropped: Counter[int] = Counter()
+        run_flags = _compute_run_rep_flags(rules)
         with output_writer(output_path, output_container) as writer:
             for location, raw in iter_raw(replay, input_container):
                 if input_path == "-" and location.startswith(replay):
@@ -359,7 +448,9 @@ def transform_dataset(
                         f"Duplicate record ID {record.record_id!r}",
                         location,
                     )
-                transformed, drop_index = apply_rules(record, rules)
+                transformed, drop_index = apply_rules(
+                    record, rules, _rep_flags_by_rule=run_flags
+                )
                 if transformed is None:
                     dropped[drop_index] += 1
                     continue
