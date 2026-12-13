@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from itertools import islice
 import re
 import zlib
 
@@ -15,8 +16,7 @@ import zlib
 _UNIT_RE = re.compile(
     r"[A-Za-z0-9_]+|[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]"
 )
-_CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
-_PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n")
+_ASCII_UNIT_RE = re.compile(r"[a-z0-9_]+")
 _FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 
 _TAIL_WINDOW_CHARS = 2000
@@ -34,6 +34,9 @@ class TrailingLoop:
     repeats: int = 0
     span_chars: int = 0
     excerpt: str = ""
+
+
+_NO_LOOP = TrailingLoop(False)
 
 
 @dataclass(frozen=True)
@@ -88,9 +91,9 @@ def _excess_duplicate_ratios(items: list[str], min_items: int) -> tuple[float, f
     total = len(items)
     if total < min_items:
         return 0.0, 0.0
-    counts = Counter(items)
-    if len(counts) == total:
+    if len(set(items)) == total:
         return 0.0, 0.0
+    counts = Counter(items)
     dup_items = 0
     dup_chars = 0
     total_chars = 0
@@ -106,36 +109,105 @@ def _excess_duplicate_ratios(items: list[str], min_items: int) -> tuple[float, f
     return item_ratio, char_ratio
 
 
-def _choose_ngram_size(units: list[str], override: int | None) -> int:
+def _lines_and_paragraphs(text: str) -> tuple[list[str], list[str]]:
+    """Extract non-empty stripped lines and whitespace-normalized blank-line paragraphs in one pass."""
+    if "\n" not in text:
+        stripped = text.strip()
+        if not stripped:
+            return [], []
+        return [stripped], [stripped]
+    lines: list[str] = []
+    para_groups: list[list[str]] = []
+    cur: list[str] = []
+    append_line = lines.append
+    append_cur = cur.append
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped:
+            append_line(stripped)
+            append_cur(stripped)
+        elif cur:
+            para_groups.append(cur)
+            cur = []
+            append_cur = cur.append
+    if cur:
+        para_groups.append(cur)
+    if len(para_groups) < _DEFAULT_MIN_PARAGRAPHS:
+        paragraphs = [" ".join(group) for group in para_groups]
+    else:
+        paragraphs = [" ".join(" ".join(group).split()) for group in para_groups]
+    return lines, paragraphs
+
+
+def _choose_ngram_size(
+    units: list[str], override: int | None, *, is_ascii: bool = False
+) -> int:
     if override is not None:
         return override
-    if not units:
+    if is_ascii or not units:
         return 5
+    # Every token produced by _UNIT_RE is either ASCII [A-Za-z0-9_]+ or a single CJK char.
     sample = units[:200]
-    cjk_units = sum(1 for u in sample if len(u) == 1 and _CJK_RE.match(u))
-    return 10 if (cjk_units / len(sample)) >= 0.3 else 5
+    n_sample = len(sample)
+    cjk_units = n_sample - sum(map(str.isascii, sample))
+    return 10 if (cjk_units * 10 >= n_sample * 3) else 5
+
+
+def _ngram_stream(units: list[str], ngram_size: int):
+    if ngram_size == 5:
+        return zip(units, units[1:], units[2:], units[3:], units[4:])
+    if ngram_size == 10:
+        return zip(
+            units,
+            units[1:],
+            units[2:],
+            units[3:],
+            units[4:],
+            units[5:],
+            units[6:],
+            units[7:],
+            units[8:],
+            units[9:],
+        )
+    return zip(*(islice(units, offset, None) for offset in range(ngram_size)))
 
 
 def _ngram_ratios(
-    units: list[str], ngram_size: int, min_units: int
+    units: list[str],
+    ngram_size: int,
+    min_units: int,
+    *,
+    need_top: bool = True,
 ) -> tuple[float, float]:
     n_units = len(units)
     if n_units < max(min_units, ngram_size + 1):
         return 0.0, 0.0
     total_ngrams = n_units - ngram_size + 1
-    ngrams = zip(*(units[offset:] for offset in range(ngram_size)))
-    counts = Counter(ngrams)
-    if len(counts) == total_ngrams:
+
+    # Pure single-character units (common for CJK) map bijectively to string slices,
+    # avoiding tuple allocation per n-gram while producing identical counts.
+    joined = "".join(units) if ngram_size > 5 else None
+    if joined is not None and len(joined) == n_units:
+        unique_count = len({joined[i : i + ngram_size] for i in range(total_ngrams)})
+        if unique_count == total_ngrams:
+            return 0.0, 0.0
+        dup_ratio = (total_ngrams - unique_count) / total_ngrams
+        if not need_top:
+            return dup_ratio, 0.0
+        counts = Counter(joined[i : i + ngram_size] for i in range(total_ngrams))
+        max_count = max(counts.values())
+        top_ratio = min(1.0, (max_count * ngram_size) / n_units)
+        return dup_ratio, top_ratio
+
+    unique_count = len(set(_ngram_stream(units, ngram_size)))
+    if unique_count == total_ngrams:
         return 0.0, 0.0
-    dup_excess = 0
-    max_count = 1
-    for count in counts.values():
-        if count > 1:
-            dup_excess += count - 1
-            if count > max_count:
-                max_count = count
-    dup_ratio = dup_excess / total_ngrams
-    top_ratio = min(1.0, (max_count * ngram_size) / n_units) if max_count > 1 else 0.0
+    dup_ratio = (total_ngrams - unique_count) / total_ngrams
+    if not need_top:
+        return dup_ratio, 0.0
+    counts = Counter(_ngram_stream(units, ngram_size))
+    max_count = max(counts.values())
+    top_ratio = min(1.0, (max_count * ngram_size) / n_units)
     return dup_ratio, top_ratio
 
 
@@ -149,16 +221,16 @@ def detect_trailing_loop(
 ) -> TrailingLoop:
     """Detect periodic repetition at the end of a string (tolerating mid-period cutoff)."""
     if len(text) < min_span_chars:
-        return TrailingLoop(False)
+        return _NO_LOOP
     tail = " ".join(text[-window_chars:].split())
     m = len(tail)
     if m < min_span_chars:
-        return TrailingLoop(False)
+        return _NO_LOOP
 
     anchor_len = 8
     anchor = tail[m - anchor_len :]
     search_end = m - 1
-    best = TrailingLoop(False)
+    best = _NO_LOOP
 
     while search_end >= anchor_len:
         pos = tail.rfind(anchor, 0, search_end)
@@ -227,55 +299,106 @@ def measure_text_repetition(
     ngram_size: int | None = None,
     min_compression_bytes: int = _DEFAULT_MIN_COMPRESSION_BYTES,
     min_ngram_units: int = _DEFAULT_MIN_NGRAM_UNITS,
+    include_lines: bool = True,
+    include_counts: bool = True,
+    include_ngrams: bool = True,
+    include_tail_ngrams: bool = True,
+    include_top_ngram: bool = True,
+    include_compression: bool = True,
+    include_trailing_loop: bool = True,
+    include_code_fence: bool = True,
 ) -> TextRepetitionMetrics:
     """Compute intra-sample repetition and structural truncation metrics for one text."""
     char_count = len(text)
-    raw_bytes = text.encode("utf-8")
-    byte_count = len(raw_bytes)
+    is_ascii = text.isascii()
 
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    dup_line_ratio, dup_line_char_ratio = _excess_duplicate_ratios(
-        lines, _DEFAULT_MIN_LINES
-    )
-
-    paragraphs = [
-        " ".join(part.split())
-        for part in _PARAGRAPH_SPLIT_RE.split(text)
-        if part.strip()
-    ]
-    dup_para_ratio, dup_para_char_ratio = _excess_duplicate_ratios(
-        paragraphs, _DEFAULT_MIN_PARAGRAPHS
-    )
-
-    units = _UNIT_RE.findall(text.casefold())
-    resolved_n = _choose_ngram_size(units, ngram_size)
-    dup_ngram_ratio, top_ngram_ratio = _ngram_ratios(
-        units, resolved_n, min_ngram_units
-    )
-
-    if char_count > _TAIL_NGRAM_WINDOW_CHARS:
-        tail_units = _UNIT_RE.findall(text[-_TAIL_NGRAM_WINDOW_CHARS :].casefold())
-        tail_n = _choose_ngram_size(tail_units, ngram_size)
-        tail_dup_ngram_ratio, _ = _ngram_ratios(
-            tail_units, tail_n, min(min_ngram_units, 30)
+    if include_lines and (include_counts or text.count("\n") >= _DEFAULT_MIN_LINES - 1):
+        lines, paragraphs = _lines_and_paragraphs(text)
+        line_count = len(lines)
+        paragraph_count = len(paragraphs)
+        dup_line_ratio, dup_line_char_ratio = _excess_duplicate_ratios(
+            lines, _DEFAULT_MIN_LINES
+        )
+        dup_para_ratio, dup_para_char_ratio = _excess_duplicate_ratios(
+            paragraphs, _DEFAULT_MIN_PARAGRAPHS
         )
     else:
-        tail_dup_ngram_ratio = dup_ngram_ratio
+        line_count = 0
+        paragraph_count = 0
+        dup_line_ratio = dup_line_char_ratio = 0.0
+        dup_para_ratio = dup_para_char_ratio = 0.0
 
-    compression_ratio = (
-        len(zlib.compress(raw_bytes, level=1)) / byte_count
-        if byte_count >= min_compression_bytes
-        else None
-    )
-    trailing = detect_trailing_loop(text)
-    unclosed_fence = has_unclosed_code_fence(text)
+    unit_count = 0
+    resolved_n = ngram_size if ngram_size is not None else 5
+    dup_ngram_ratio = top_ngram_ratio = tail_dup_ngram_ratio = 0.0
+
+    if include_ngrams or include_tail_ngrams:
+        if include_ngrams or char_count <= _TAIL_NGRAM_WINDOW_CHARS:
+            units = (
+                _ASCII_UNIT_RE.findall(text.lower())
+                if is_ascii
+                else _UNIT_RE.findall(text.casefold())
+            )
+            unit_count = len(units)
+            resolved_n = _choose_ngram_size(units, ngram_size, is_ascii=is_ascii)
+            dup_ngram_ratio, top_ngram_ratio = _ngram_ratios(
+                units, resolved_n, min_ngram_units, need_top=include_top_ngram
+            )
+        if include_tail_ngrams:
+            if char_count > _TAIL_NGRAM_WINDOW_CHARS:
+                tail_slice = text[-_TAIL_NGRAM_WINDOW_CHARS :]
+                tail_ascii = is_ascii or tail_slice.isascii()
+                tail_units = (
+                    _ASCII_UNIT_RE.findall(tail_slice.lower())
+                    if tail_ascii
+                    else _UNIT_RE.findall(tail_slice.casefold())
+                )
+                tail_n = _choose_ngram_size(
+                    tail_units, ngram_size, is_ascii=tail_ascii
+                )
+                tail_dup_ngram_ratio, _ = _ngram_ratios(
+                    tail_units,
+                    tail_n,
+                    min(min_ngram_units, 30),
+                    need_top=False,
+                )
+            else:
+                tail_dup_ngram_ratio = dup_ngram_ratio
+
+    if include_compression:
+        # UTF-8 is at most 4 bytes/char (1 byte/char for ASCII), so skip encoding tiny strings.
+        if is_ascii:
+            byte_count = char_count
+            if byte_count >= min_compression_bytes:
+                compression_ratio = (
+                    len(zlib.compress(text.encode("ascii"), level=1)) / byte_count
+                )
+            else:
+                compression_ratio = None
+        elif char_count * 4 < min_compression_bytes:
+            byte_count = len(text.encode("utf-8"))
+            compression_ratio = None
+        else:
+            raw_bytes = text.encode("utf-8")
+            byte_count = len(raw_bytes)
+            compression_ratio = (
+                len(zlib.compress(raw_bytes, level=1)) / byte_count
+                if byte_count >= min_compression_bytes
+                else None
+            )
+    else:
+        byte_count = char_count if is_ascii else 0
+        compression_ratio = None
+
+    trailing = detect_trailing_loop(text) if include_trailing_loop else _NO_LOOP
+    unclosed_fence = has_unclosed_code_fence(text) if include_code_fence else False
 
     return TextRepetitionMetrics(
         char_count=char_count,
         byte_count=byte_count,
-        line_count=len(lines),
-        paragraph_count=len(paragraphs),
-        unit_count=len(units),
+        line_count=line_count,
+        paragraph_count=paragraph_count,
+        unit_count=unit_count,
         ngram_size=resolved_n,
         duplicate_line_ratio=dup_line_ratio,
         duplicate_line_char_ratio=dup_line_char_ratio,

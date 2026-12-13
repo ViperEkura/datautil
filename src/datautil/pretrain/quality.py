@@ -123,7 +123,19 @@ def document_quality_issues(
         check("max_chars", len(text), "max", quality["max_chars"])
     rep_cfg = quality.get("repetition")
     if rep_cfg:
-        rep = measure_text_repetition(text)
+        rep = measure_text_repetition(
+            text,
+            include_lines=(
+                "max_dup_line_ratio" in rep_cfg
+                or "max_dup_paragraph_ratio" in rep_cfg
+            ),
+            include_ngrams="max_dup_ngram_ratio" in rep_cfg,
+            include_tail_ngrams="max_tail_dup_ngram_ratio" in rep_cfg,
+            include_top_ngram=False,
+            include_compression="min_compression_ratio" in rep_cfg,
+            include_trailing_loop=bool(rep_cfg.get("no_trailing_loop")),
+            include_code_fence=bool(rep_cfg.get("no_unclosed_code_fence")),
+        )
         if "max_dup_line_ratio" in rep_cfg:
             check(
                 "repetition.duplicate_line_ratio",

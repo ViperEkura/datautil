@@ -76,23 +76,42 @@ def analyze_record(record: DatasetRecord) -> dict[str, Any]:
     thinking_chars = thinking_messages = malformed_thinking_messages = 0
     field_messages = tag_messages = duplicate_sources = 0
     call_ids: list[str] = []
-    result_ids: set[str] = set()
+    result_ids: set[str] | None = None
     chain_lengths: list[int] = []
     current_chain = max_parallel_calls = 0
-    role_counts: Counter[str] = Counter(
-        message.role for message in record.conversation.messages
-    )
-    content_chars = sum(
-        len(message.content) for message in record.conversation.messages
-    )
+    content_chars = user_chars = assistant_chars = 0
+    role_counts = {
+        "system": 0,
+        "developer": 0,
+        "user": 0,
+        "assistant": 0,
+        "tool": 0,
+    }
+    messages = record.conversation.messages
 
-    for message in record.conversation.messages:
-        if message.role == "assistant":
-            blocks = _THINK_BLOCK.findall(message.content)
-            if message.content.count("<think>") != len(blocks) or message.content.count(
-                "</think>"
-            ) != len(blocks):
-                malformed_thinking_messages += 1
+    for message in messages:
+        role = message.role
+        if role in role_counts:
+            role_counts[role] += 1
+        content = message.content
+        c_len = len(content)
+        content_chars += c_len
+        if role == "user":
+            user_chars += c_len
+            if current_chain:
+                chain_lengths.append(current_chain)
+                current_chain = 0
+            continue
+        if role == "assistant":
+            assistant_chars += c_len
+            if "<think>" in content or "</think>" in content:
+                blocks = _THINK_BLOCK.findall(content)
+                if content.count("<think>") != len(blocks) or content.count(
+                    "</think>"
+                ) != len(blocks):
+                    malformed_thinking_messages += 1
+            else:
+                blocks = ()
             if message.thinking is not None and blocks:
                 duplicate_sources += 1
             if message.thinking:
@@ -107,10 +126,13 @@ def analyze_record(record: DatasetRecord) -> dict[str, Any]:
             if message.tool_calls:
                 current_chain += 1
                 call_ids.extend(call.id for call in message.tool_calls)
-                max_parallel_calls = max(max_parallel_calls, len(message.tool_calls))
+                n_calls = len(message.tool_calls)
+                if n_calls > max_parallel_calls:
+                    max_parallel_calls = n_calls
                 continue
-
-        if message.role == "tool" and message.tool_call_id:
+        elif role == "tool" and message.tool_call_id:
+            if result_ids is None:
+                result_ids = set()
             result_ids.add(message.tool_call_id)
             continue
         if current_chain:
@@ -119,38 +141,45 @@ def analyze_record(record: DatasetRecord) -> dict[str, Any]:
 
     if current_chain:
         chain_lengths.append(current_chain)
-    sources = [
-        source
-        for source, count in (("field", field_messages), ("tag", tag_messages))
-        if count
-    ]
+    if field_messages and tag_messages:
+        thinking_source = "field+tag"
+    elif field_messages:
+        thinking_source = "field"
+    elif tag_messages:
+        thinking_source = "tag"
+    else:
+        thinking_source = "none"
+    if call_ids:
+        unanswered = (
+            len(call_ids)
+            if result_ids is None
+            else sum(call_id not in result_ids for call_id in call_ids)
+        )
+        max_chain = max(chain_lengths, default=0)
+        tool_rounds = sum(chain_lengths)
+    else:
+        unanswered = 0
+        max_chain = 0
+        tool_rounds = 0
     return {
         "record_id": record.record_id,
-        "message_count": len(record.conversation.messages),
-        "role_counts": {role: role_counts[role] for role in _ROLES},
+        "message_count": len(messages),
+        "role_counts": role_counts,
         "content_chars": content_chars,
-        "user_chars": sum(
-            len(message.content)
-            for message in record.conversation.messages
-            if message.role == "user"
-        ),
-        "assistant_chars": sum(
-            len(message.content)
-            for message in record.conversation.messages
-            if message.role == "assistant"
-        ),
+        "user_chars": user_chars,
+        "assistant_chars": assistant_chars,
         "thinking_observed": bool(thinking_messages),
         "thinking_chars": thinking_chars,
         "thinking_messages": thinking_messages,
-        "thinking_source": "+".join(sources) if sources else "none",
+        "thinking_source": thinking_source,
         "malformed_thinking_messages": malformed_thinking_messages,
         "duplicate_thinking_sources": duplicate_sources,
         "tool_call_count": len(call_ids),
-        "tool_rounds": sum(chain_lengths),
+        "tool_rounds": tool_rounds,
         "tool_chain_lengths": chain_lengths,
-        "max_tool_chain_length": max(chain_lengths, default=0),
+        "max_tool_chain_length": max_chain,
         "max_parallel_calls": max_parallel_calls,
-        "unanswered_tool_calls": sum(call_id not in result_ids for call_id in call_ids),
+        "unanswered_tool_calls": unanswered,
     }
 
 
@@ -184,7 +213,9 @@ def analyze_dataset(
             count += 1
             messages_total += row["message_count"]
             content_chars_total += row["content_chars"]
-            roles.update(row["role_counts"])
+            for r_key, r_cnt in row["role_counts"].items():
+                if r_cnt:
+                    roles[r_key] += r_cnt
             message_lengths[row["message_count"]] += 1
             content_lengths[row["content_chars"]] += 1
             thinking_lengths[row["thinking_chars"]] += 1
@@ -196,7 +227,8 @@ def analyze_dataset(
             malformed += row["malformed_thinking_messages"]
             source_counts[row["thinking_source"]] += 1
             max_chain_histogram[row["max_tool_chain_length"]] += 1
-            chain_histogram.update(row["tool_chain_lengths"])
+            if row["tool_chain_lengths"]:
+                chain_histogram.update(row["tool_chain_lengths"])
     adapter = ADAPTERS.get(observed_format) if observed_format else None
     source_labels: Counter[str] = Counter()
     for role, role_count in roles.items():

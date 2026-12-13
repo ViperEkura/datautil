@@ -4,7 +4,6 @@ import shutil
 import sys
 import tempfile
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -43,9 +42,15 @@ def read_records(
                     location,
                 )
             selected = choices[0]
-        record = replace(
-            ADAPTERS[selected].parse(raw, location), source_format=selected
-        )
+        record = ADAPTERS[selected].parse(raw, location)
+        if record.source_format != selected:
+            record = DatasetRecord(
+                record.record_id,
+                record.conversation,
+                record.source_location,
+                record.metadata,
+                selected,
+            )
         validate_record(record)
         if check_duplicate_ids:
             if id_index is None:

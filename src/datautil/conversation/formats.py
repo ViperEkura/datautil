@@ -41,95 +41,126 @@ class OpenAIMessagesAdapter:
         return role
 
     def parse(self, raw: Any, location: str) -> DatasetRecord:
-        if not isinstance(raw, dict) or not isinstance(raw.get("messages"), list):
+        if type(raw) is not dict and not isinstance(raw, dict):
+            raise DataError(
+                "invalid_structure",
+                "Expected an object with a messages array",
+                location,
+            )
+        raw_messages = raw.get("messages")
+        if type(raw_messages) is not list and not isinstance(raw_messages, list):
             raise DataError(
                 "invalid_structure",
                 "Expected an object with a messages array",
                 location,
             )
         messages: list[Message] = []
-        for index, item in enumerate(raw["messages"]):
-            if not isinstance(item, dict) or not isinstance(item.get("role"), str):
+        append_msg = messages.append
+        msg_cls = Message
+        tool_cls = ToolCall
+        for index, item in enumerate(raw_messages):
+            if type(item) is not dict and not isinstance(item, dict):
+                raise DataError(
+                    "invalid_message", f"messages[{index}] needs a role", location
+                )
+            role = item.get("role")
+            if type(role) is not str and not isinstance(role, str):
                 raise DataError(
                     "invalid_message", f"messages[{index}] needs a role", location
                 )
             content = item.get("content")
             if content is None:
                 content = ""
-            if isinstance(content, list):
-                chunks = []
-                for part in content:
-                    if (
-                        not isinstance(part, dict)
-                        or part.get("type") not in ("text", "input_text", "output_text")
-                        or not isinstance(part.get("text"), str)
-                    ):
-                        raise DataError(
-                            "unsupported_content",
-                            f"messages[{index}] has a non-text part",
-                            location,
-                        )
-                    chunks.append(part["text"])
-                content = "".join(chunks)
-            if not isinstance(content, str):
-                raise DataError(
-                    "invalid_content",
-                    f"messages[{index}].content must be text",
-                    location,
-                )
+            elif type(content) is not str:
+                if type(content) is list or isinstance(content, list):
+                    chunks = []
+                    for part in content:
+                        if (
+                            (type(part) is not dict and not isinstance(part, dict))
+                            or part.get("type") not in ("text", "input_text", "output_text")
+                            or not isinstance(part.get("text"), str)
+                        ):
+                            raise DataError(
+                                "unsupported_content",
+                                f"messages[{index}] has a non-text part",
+                                location,
+                            )
+                        chunks.append(part["text"])
+                    content = "".join(chunks)
+                elif not isinstance(content, str):
+                    raise DataError(
+                        "invalid_content",
+                        f"messages[{index}].content must be text",
+                        location,
+                    )
             thinking = item.get("reasoning_content")
-            if thinking is not None and not isinstance(thinking, str):
+            if thinking is not None and type(thinking) is not str and not isinstance(thinking, str):
                 raise DataError(
                     "invalid_content",
                     f"messages[{index}].reasoning_content must be text",
                     location,
                 )
-            calls = []
-            for call in item.get("tool_calls") or []:
-                if not isinstance(call, dict) or not isinstance(
-                    call.get("function"), dict
-                ):
-                    raise DataError(
-                        "invalid_tool_call",
-                        f"messages[{index}] has an invalid tool call",
-                        location,
-                    )
-                function = call["function"]
-                if not all(
-                    isinstance(x, str)
-                    for x in (
-                        call.get("id"),
-                        function.get("name"),
-                        function.get("arguments"),
-                    )
-                ):
-                    raise DataError(
-                        "invalid_tool_call",
-                        f"messages[{index}] has an invalid tool call",
-                        location,
-                    )
-                calls.append(
-                    ToolCall(call["id"], function["name"], function["arguments"])
-                )
-            messages.append(
-                Message(
-                    item["role"],
+            raw_calls = item.get("tool_calls")
+            if raw_calls:
+                calls = []
+                for call in raw_calls:
+                    if not isinstance(call, dict) or not isinstance(
+                        call.get("function"), dict
+                    ):
+                        raise DataError(
+                            "invalid_tool_call",
+                            f"messages[{index}] has an invalid tool call",
+                            location,
+                        )
+                    function = call["function"]
+                    call_id = call.get("id")
+                    func_name = function.get("name")
+                    func_args = function.get("arguments")
+                    if not (
+                        isinstance(call_id, str)
+                        and isinstance(func_name, str)
+                        and isinstance(func_args, str)
+                    ):
+                        raise DataError(
+                            "invalid_tool_call",
+                            f"messages[{index}] has an invalid tool call",
+                            location,
+                        )
+                    calls.append(tool_cls(call_id, func_name, func_args))
+                calls_tuple = tuple(calls)
+            else:
+                calls_tuple = ()
+            append_msg(
+                msg_cls(
+                    role,
                     content,
-                    tuple(calls),
+                    calls_tuple,
                     item.get("tool_call_id"),
                     item.get("name"),
                     thinking,
                 )
             )
-        metadata = {
-            key: value for key, value in raw.items() if key not in {"id", "messages"}
-        }
+        if len(raw) == 2 and "id" in raw:
+            metadata: dict[str, Any] = {}
+        elif len(raw) == 1:
+            metadata = {}
+        else:
+            metadata = {
+                key: value for key, value in raw.items() if key not in {"id", "messages"}
+            }
+        raw_id = raw.get("id")
+        record_id = (
+            raw_id
+            if type(raw_id) is str
+            else (str(raw_id) if raw_id is not None else _id(raw, location))
+        )
         return DatasetRecord(
-            _id(raw, location), Conversation(tuple(messages)), location, metadata
+            record_id, Conversation(tuple(messages)), location, metadata, self.name
         )
 
     def serialize(self, record: DatasetRecord) -> dict[str, Any]:
         messages = []
+        append_msg = messages.append
         for item in record.conversation.messages:
             value: dict[str, Any] = {"role": item.role, "content": item.content}
             if item.tool_calls:
@@ -147,7 +178,9 @@ class OpenAIMessagesAdapter:
                 value["name"] = item.name
             if item.thinking is not None:
                 value["reasoning_content"] = item.thinking
-            messages.append(value)
+            append_msg(value)
+        if not record.metadata:
+            return {"id": record.record_id, "messages": messages}
         return {"id": record.record_id, "messages": messages, **record.metadata}
 
 
@@ -187,7 +220,11 @@ class ShareGPTAdapter:
             if key not in {"id", "conversations"}
         }
         return DatasetRecord(
-            _id(raw, location), Conversation(tuple(messages)), location, metadata
+            _id(raw, location),
+            Conversation(tuple(messages)),
+            location,
+            metadata,
+            self.name,
         )
 
     def serialize(self, record: DatasetRecord) -> dict[str, Any]:
@@ -340,19 +377,23 @@ def detect_record(raw: Any) -> list[str]:
     return matches
 
 
+_ALLOWED_ROLES = frozenset({"system", "developer", "user", "assistant", "tool"})
+
+
 def validate_record(record: DatasetRecord) -> None:
     messages = record.conversation.messages
     if not messages:
         raise DataError(
             "empty_conversation", "Conversation has no messages", record.source_location
         )
-    allowed = {"system", "developer", "user", "assistant", "tool"}
-    calls = {call.id for message in messages for call in message.tool_calls}
+    allowed = _ALLOWED_ROLES
+    calls: set[str] | None = None
     for index, message in enumerate(messages):
-        if message.role not in allowed:
+        role = message.role
+        if role not in allowed:
             raise DataError(
                 "invalid_role",
-                f"messages[{index}] has unknown role {message.role!r}",
+                f"messages[{index}] has unknown role {role!r}",
                 record.source_location,
             )
         if not message.content and not message.tool_calls and not message.thinking:
@@ -361,11 +402,12 @@ def validate_record(record: DatasetRecord) -> None:
                 f"messages[{index}] has no content, thinking, or tool call",
                 record.source_location,
             )
-        if message.role == "tool" and (
-            not message.tool_call_id or message.tool_call_id not in calls
-        ):
-            raise DataError(
-                "orphan_tool_result",
-                f"messages[{index}] has no matching tool call",
-                record.source_location,
-            )
+        if role == "tool":
+            if calls is None:
+                calls = {call.id for msg in messages for call in msg.tool_calls}
+            if not message.tool_call_id or message.tool_call_id not in calls:
+                raise DataError(
+                    "orphan_tool_result",
+                    f"messages[{index}] has no matching tool call",
+                    record.source_location,
+                )

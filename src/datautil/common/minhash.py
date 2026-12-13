@@ -19,7 +19,7 @@ _U32_C1 = np.uint32(0x85EBCA6B)
 _U32_C2 = np.uint32(0xC2B2AE35)
 _UNPACK_U32 = struct.Struct("<I").unpack_from
 _INTERNAL_CHUNK = 512
-_MAX_HASH_CACHE = 65536
+_MAX_HASH_CACHE = 131072
 
 
 def _fast_sha1_hash32(data: bytes) -> int:
@@ -81,24 +81,27 @@ class MinHashEncoder:
         self._mask: Optional[np.ndarray] = None
         self._buf_u32: Optional[np.ndarray] = None
 
+    def _vectorized_fmix_u32(self, strings: list[str]) -> np.ndarray:
+        if self._is_default_sha1:
+            raw = b"".join(_sha1(s.encode("utf-8")).digest()[:4] for s in strings)
+            hv = np.frombuffer(raw, dtype="<u4").copy()
+        else:
+            hv = np.fromiter(
+                map(zlib.crc32, map(str.encode, strings)),
+                dtype=np.uint32,
+                count=len(strings),
+            )
+        hv ^= hv >> _U32_16
+        hv *= _U32_C1
+        hv ^= hv >> _U32_13
+        hv *= _U32_C2
+        hv ^= hv >> _U32_16
+        return hv
+
     def _fmix_hashes_u32(self, strings: list[str]) -> np.ndarray:
         n = len(strings)
         if not self._cache_hashes:
-            if self._is_default_sha1:
-                raw = b"".join(_sha1(s.encode("utf-8")).digest()[:4] for s in strings)
-                hv = np.frombuffer(raw, dtype="<u4").reshape(-1, 1).copy()
-            else:
-                hv = np.fromiter(
-                    map(zlib.crc32, map(str.encode, strings)),
-                    dtype=np.uint32,
-                    count=n,
-                ).reshape(-1, 1)
-            hv ^= hv >> _U32_16
-            hv *= _U32_C1
-            hv ^= hv >> _U32_13
-            hv *= _U32_C2
-            hv ^= hv >> _U32_16
-            return hv
+            return self._vectorized_fmix_u32(strings).reshape(-1, 1)
 
         cache = self._hash_cache
         # Fast C-level lookup path when all strings are already cached.
@@ -109,28 +112,53 @@ class MinHashEncoder:
         except KeyError:
             pass
 
-        hash_one = (
-            _fast_sha1_fmix32
-            if self._is_default_sha1
-            else (lambda s: _fmix32_scalar(zlib.crc32(s.encode("utf-8"))))
-        )
-        cache_get = cache.get
-        if not self._cache_full:
-            for s in strings:
-                if s not in cache:
-                    cache[s] = hash_one(s)
+        missing = [s for s in strings if s not in cache]
+        n_miss = len(missing)
+        if n_miss <= 16:
+            hash_one = (
+                _fast_sha1_fmix32
+                if self._is_default_sha1
+                else (lambda s: _fmix32_scalar(zlib.crc32(s.encode("utf-8"))))
+            )
+            if not self._cache_full:
+                room = _MAX_HASH_CACHE - len(cache)
+                if n_miss <= room:
+                    for s in missing:
+                        cache[s] = hash_one(s)
                     if len(cache) >= _MAX_HASH_CACHE:
                         self._cache_full = True
-                        break
+                    return np.fromiter(
+                        map(cache.__getitem__, strings), dtype=np.uint32, count=n
+                    ).reshape(-1, 1)
+                for s in missing[:room]:
+                    cache[s] = hash_one(s)
+                self._cache_full = True
+                local = {s: hash_one(s) for s in missing[room:]}
+            else:
+                local = {s: hash_one(s) for s in missing}
+        else:
+            hv_list = self._vectorized_fmix_u32(missing).tolist()
             if not self._cache_full:
-                return np.fromiter(
-                    map(cache.__getitem__, strings), dtype=np.uint32, count=n
-                ).reshape(-1, 1)
+                room = _MAX_HASH_CACHE - len(cache)
+                if n_miss <= room:
+                    cache.update(zip(missing, hv_list))
+                    if len(cache) >= _MAX_HASH_CACHE:
+                        self._cache_full = True
+                    return np.fromiter(
+                        map(cache.__getitem__, strings), dtype=np.uint32, count=n
+                    ).reshape(-1, 1)
+                cache.update(zip(missing[:room], hv_list[:room]))
+                self._cache_full = True
+                local = dict(zip(missing[room:], hv_list[room:]))
+            else:
+                local = dict(zip(missing, hv_list))
 
-        out = [
-            hv if (hv := cache_get(s)) is not None else hash_one(s) for s in strings
-        ]
-        return np.array(out, dtype=np.uint32).reshape(-1, 1)
+        cache_get = cache.get
+        return np.fromiter(
+            (v if (v := cache_get(s)) is not None else local[s] for s in strings),
+            dtype=np.uint32,
+            count=n,
+        ).reshape(-1, 1)
 
     def _compute_legacy_fast(self, features: Iterable[str]) -> MinHash:
         sketch = self._sketch
