@@ -78,3 +78,55 @@ def render_analysis(summary: dict[str, Any]) -> str:
     if summary["malformed_thinking_messages"]:
         lines.append(f"Malformed thinking: {summary['malformed_thinking_messages']:,}")
     return "\n".join(lines).rstrip()
+
+
+def render_check(report: dict[str, Any]) -> str:
+    """Render a compact multi-section terminal report for `datautil check`."""
+    sections: list[str] = []
+
+    validation = report.get("validation")
+    if validation is not None:
+        header = (
+            f"Validation: {validation['valid_count']:,}/{validation['read_count']:,} valid"
+            f"  Issues: {validation['issue_count']:,}"
+        )
+        if report.get("sampled"):
+            header += f"  (sampled first {report['sample_limit']:,})"
+        val_lines = [header]
+        for issue in validation["issues"][:5]:
+            val_lines.append(
+                f"  - [{issue['code']}] {issue['location']}: {issue['message']}"
+            )
+        if validation["issue_count"] > 5:
+            val_lines.append(
+                f"  ... ({validation['issue_count'] - 5:,} more; pass --json for details)"
+            )
+        sections.append("\n".join(val_lines))
+
+    summary = report.get("summary")
+    if summary is not None:
+        sections.append(render_analysis(summary))
+
+    repetition = report.get("repetition")
+    if repetition is not None:
+        rep_lines = [
+            f"Repetition: {repetition['flagged_count']:,}/{repetition['record_count']:,}"
+            f" flagged ({repetition['flagged_rate']:.1%})"
+        ]
+        if repetition["reason_counts"]:
+            reasons = ", ".join(
+                f"{key}={value:,}"
+                for key, value in sorted(
+                    repetition["reason_counts"].items(), key=lambda kv: (-kv[1], kv[0])
+                )
+            )
+            rep_lines.append(f"  Reasons: {reasons}")
+        if repetition["top_assistant_prefixes"]:
+            top = repetition["top_assistant_prefixes"][0]
+            rep_lines.append(
+                f"  Top opening ({top['share']:.1%}, {top['count']:,}): {top['prefix']!r}"
+            )
+        sections.append("\n".join(rep_lines))
+
+    return "\n\n".join(sections).rstrip()
+

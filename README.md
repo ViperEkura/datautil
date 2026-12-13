@@ -18,30 +18,20 @@ See the [usage guide](docs/usage.md) for command examples, the [design document]
 
 ```text
 datautil
-├── format
-│   ├── list
-│   ├── detect INPUT
-│   └── convert INPUT -o OUTPUT [--from FORMAT] [--to FORMAT]
-├── analyze
-│   ├── inspect INPUT
-│   ├── validate INPUT [--from FORMAT] [--to FORMAT]
-│   ├── summary INPUT [--json] [-o RECORDS.jsonl]
-│   ├── repetition INPUT [-o FLAGGED.jsonl]
-│   ├── labels LABELS.jsonl [--by domain|usage_topic]
-│   └── classify INPUT (--sample N | --all) -o LABELS.jsonl
-├── prepare
-│   ├── clean INPUT -o OUTPUT --from FORMAT --rules RULES.yaml
-│   ├── dedup
-│   │   ├── scan INPUT -o GROUPS.jsonl [--scope conversation|user]
-│   │   └── apply INPUT --groups GROUPS.jsonl -o OUTPUT --keep first
-│   ├── sample INPUT -o OUTPUT --count N [--seed 42]
-│   ├── split INPUT --train TRAIN --test TEST [--groups GROUPS.jsonl]
-│   └── build RECIPE.yaml
-└── pipeline
-    └── run PIPELINE.yaml
+├── check INPUT [--only validate,summary,repetition] [--sample N] [--json] [-o FLAGGED.jsonl]
+├── convert [INPUT] [-o OUTPUT] [--from FORMAT] [--to FORMAT] [--detect] [--list-formats]
+├── clean INPUT -o OUTPUT (--rules RULES.yaml | --preset sft-anti-repetition) [--from FORMAT]
+├── dedup INPUT -o OUTPUT [--threshold 0.8] [--scope conversation|user] [--scan-only | --apply-groups GROUPS]
+├── sample INPUT -o OUTPUT --count N [--seed 42]
+├── split INPUT --train TRAIN --test TEST [--groups GROUPS.jsonl]
+├── label INPUT (--sample N | --all) -o LABELS.jsonl | --stats [--by domain|usage_topic]
+├── pretrain
+│   ├── build RECIPE.yaml
+│   └── index --manifest MANIFEST.json --output DIR --profile astrai-100b
+└── run PIPELINE.yaml
 ```
 
-Run `datautil GROUP --help` or `datautil GROUP ACTION --help` for options.
+Run `datautil COMMAND --help` for options. Legacy grouped commands (`format`, `analyze`, `prepare`, `pipeline`) remain supported aliases for existing scripts and pipelines.
 JSON, JSONL, and Parquet are storage backends; OpenAI messages, ShareGPT,
 Alpaca, and document are record formats. YAML profiles map custom record
 layouts. Select storage with `--input-storage` / `--output-storage`, or
@@ -49,18 +39,25 @@ let filenames choose it. Select record structure independently with
 `--from` / `--to`.
 
 ```bash
+# Single-pass health check (validation + summary + intra-sample repetition).
+datautil check sft.jsonl
+
 # Change storage while retaining the original fields.
-datautil format convert input.jsonl -o output.parquet
+datautil convert input.jsonl -o output.parquet
 
 # Change both storage and conversation structure.
-datautil format convert input.parquet -o output.jsonl --from sharegpt --to openai-messages
+datautil convert input.parquet -o output.jsonl --from sharegpt --to openai-messages
+
+# Clean intra-sample loops/truncation with the built-in preset, then deduplicate in one step.
+datautil clean sft.jsonl -o clean.jsonl --preset sft-anti-repetition
+datautil dedup clean.jsonl -o unique.jsonl --scope conversation
 
 # Map document fields while changing storage.
-datautil format convert web.jsonl -o documents.parquet \
+datautil convert web.jsonl -o documents.parquet \
   --from web-document --to document --format-config examples/custom-document.yaml
 
 # Run a document cleaning, deduplication, and mixing recipe.
-datautil prepare build examples/pretrain.yaml
+datautil pretrain build examples/pretrain.yaml
 ```
 
 Omitting both `--from` and `--to` performs raw storage conversion.
@@ -198,15 +195,15 @@ Each stage commits independent binary shards and a completion marker. Relaunch w
 
 ## Configurable processing
 
-`datautil prepare clean` applies a versioned YAML rule list in order. Supported operations are `trim_content`, `collapse_whitespace`, `replace_text`, `drop_empty_messages`, and `keep_if`. `keep_if` combines `min_messages`, `max_messages`, `min_chars`, `max_chars`, `max_assistant_chars`, `max_thinking_chars`, `roles_all`, `roles_any`, and intra-sample repetition/truncation guards (`max_dup_line_ratio`, `max_dup_paragraph_ratio`, `max_dup_ngram_ratio`, `max_tail_dup_ngram_ratio`, `min_compression_ratio`, `no_trailing_loop`, `no_malformed_thinking`, `no_unclosed_code_fence`, `max_repeated_tool_calls`) with AND. Records failing a condition are dropped and counted by rule; remaining records are validated before output. See [`examples/clean-rules.yaml`](examples/clean-rules.yaml) and [`examples/sft-anti-repetition.yaml`](examples/sft-anti-repetition.yaml). Run `datautil analyze repetition INPUT` to diagnose intra-sample loops, truncation, and template opening concentration before filtering.
+`datautil clean` applies a versioned YAML rule list (`--rules`) or a built-in preset (`--preset sft-anti-repetition`) in order; `--from` is inferred automatically when omitted. Supported operations are `trim_content`, `collapse_whitespace`, `replace_text`, `drop_empty_messages`, and `keep_if`. `keep_if` combines `min_messages`, `max_messages`, `min_chars`, `max_chars`, `max_assistant_chars`, `max_thinking_chars`, `roles_all`, `roles_any`, and intra-sample repetition/truncation guards (`max_dup_line_ratio`, `max_dup_paragraph_ratio`, `max_dup_ngram_ratio`, `max_tail_dup_ngram_ratio`, `min_compression_ratio`, `no_trailing_loop`, `no_malformed_thinking`, `no_unclosed_code_fence`, `max_repeated_tool_calls`) with AND. Records failing a condition are dropped and counted by rule; remaining records are validated before output. See [`examples/clean-rules.yaml`](examples/clean-rules.yaml) and [`examples/sft-anti-repetition.yaml`](examples/sft-anti-repetition.yaml). Run `datautil check INPUT` for a single-pass validation, summary, and repetition report before filtering.
 
 For a complete workflow, [`examples/prepare-pipeline.yaml`](examples/prepare-pipeline.yaml) places rules inline before a deterministic sample step:
 
 ```bash
-datautil pipeline run examples/prepare-pipeline.yaml
+datautil run examples/prepare-pipeline.yaml
 ```
 
-Pipeline paths resolve relative to the YAML file, and `@step_id` refers to an earlier output. A clean step can use either inline `rules: [...]` or `rules: path/to/rules.yaml`. Only built-in operations are allowed; YAML cannot invoke arbitrary code or shell commands.
+Pipeline paths resolve relative to the YAML file, and `@step_id` refers to an earlier output (`@step_id.groups` references `groups_out` from a `dedup` step). A clean step can use `preset: sft-anti-repetition`, inline `rules: [...]`, or `rules: path/to/rules.yaml`. Only built-in operations are allowed; YAML cannot invoke arbitrary code or shell commands.
 
 Reports are JSONL files with one summary object. Exit codes: 0 success, 1 data/operation error, 2 CLI argument error, 3 I/O error.
-Read-only summaries from `format detect`, `analyze inspect`, `analyze validate`, `analyze repetition` (without `-o`), and `analyze labels` print JSON to stdout. `analyze summary` prints ASCII charts by default and JSON with `--json`. Commands that write a dataset or per-record artifact print their summary to stderr.
+Read-only summaries from `convert --list-formats`, `convert --detect`, `label --stats`, and legacy `analyze inspect`/`validate`/`repetition` print JSON to stdout. `check` (without `-o`) and legacy `analyze summary` print readable terminal views by default and JSON with `--json`. Commands that write a dataset or per-record artifact print their summary to stderr.

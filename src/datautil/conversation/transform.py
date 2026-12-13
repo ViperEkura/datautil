@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import tempfile
 from collections import Counter
 from dataclasses import replace
@@ -13,6 +14,10 @@ from datautil.common.index import DiskIndex
 from datautil.common.io import container_for, iter_raw, output_writer
 from datautil.conversation.formats import ADAPTERS, validate_record
 from datautil.conversation.model import Conversation, DatasetRecord
+from datautil.conversation.reader import (
+    replayable_input,
+    source_format as resolve_source_format,
+)
 from datautil.conversation.repetition import inspect_conversation_repetition
 
 _ROLES = {"system", "developer", "user", "assistant", "tool"}
@@ -45,6 +50,46 @@ _REPETITION_FILTER_KEYS = (
 _FILTER_KEYS = (
     _INT_FILTER_KEYS | _RATIO_FILTER_KEYS | _BOOL_FILTER_KEYS | {"roles_all", "roles_any"}
 )
+
+BUILTIN_RULE_PRESETS: dict[str, list[dict[str, Any]]] = {
+    "sft-anti-repetition": [
+        {"op": "trim_content", "roles": ["user", "assistant"]},
+        {"op": "drop_empty_messages"},
+        {
+            "op": "keep_if",
+            "conditions": {
+                "no_trailing_loop": True,
+                "no_malformed_thinking": True,
+                "no_unclosed_code_fence": True,
+            },
+        },
+        {
+            "op": "keep_if",
+            "conditions": {
+                "max_dup_line_ratio": 0.30,
+                "max_dup_paragraph_ratio": 0.30,
+                "max_dup_ngram_ratio": 0.25,
+                "max_tail_dup_ngram_ratio": 0.35,
+                "min_compression_ratio": 0.20,
+            },
+        },
+        {
+            "op": "keep_if",
+            "conditions": {
+                "max_repeated_tool_calls": 2,
+            },
+        },
+    ]
+}
+
+
+def load_preset_rules(name: str) -> list[dict[str, Any]]:
+    if name not in BUILTIN_RULE_PRESETS:
+        raise DataError(
+            "invalid_rules",
+            f"Unknown cleaning preset {name!r}; expected one of {sorted(BUILTIN_RULE_PRESETS)}",
+        )
+    return copy.deepcopy(BUILTIN_RULE_PRESETS[name])
 
 
 def load_rules(path: str) -> list[dict[str, Any]]:
@@ -282,40 +327,45 @@ def apply_rules(
 
 
 def transform_dataset(
-    input_path: str, output_path: str, source_format: str, rules: list[dict[str, Any]]
+    input_path: str,
+    output_path: str,
+    source_format: str | None,
+    rules: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    if source_format not in ADAPTERS:
-        raise DataError("unknown_format", f"Unknown format {source_format!r}")
-    adapter = ADAPTERS[source_format]
-    input_container = container_for(
-        input_path, "auto", getattr(adapter, "storage_hint", None)
-    )
-    output_container = container_for(
-        output_path, "auto", getattr(adapter, "storage_hint", None)
-    )
-    read_count = written_count = 0
-    dropped: Counter[int] = Counter()
     with (
+        replayable_input(input_path) as replay,
         tempfile.TemporaryDirectory(prefix="datautil-transform-") as directory,
         DiskIndex(directory) as index,
-        output_writer(output_path, output_container) as writer,
     ):
-        for location, raw in iter_raw(input_path, input_container):
-            read_count += 1
-            record = adapter.parse(raw, location)
-            if not index.add_unique(record.record_id):
-                raise DataError(
-                    "duplicate_record_id",
-                    f"Duplicate record ID {record.record_id!r}",
-                    location,
-                )
-            transformed, drop_index = apply_rules(record, rules)
-            if transformed is None:
-                dropped[drop_index] += 1
-                continue
-            validate_record(transformed)
-            writer.write(adapter.serialize(transformed))
-            written_count += 1
+        resolved_format = resolve_source_format(replay, source_format)
+        adapter = ADAPTERS[resolved_format]
+        input_container = container_for(
+            replay, "auto", getattr(adapter, "storage_hint", None)
+        )
+        output_container = container_for(
+            output_path, "auto", getattr(adapter, "storage_hint", None)
+        )
+        read_count = written_count = 0
+        dropped: Counter[int] = Counter()
+        with output_writer(output_path, output_container) as writer:
+            for location, raw in iter_raw(replay, input_container):
+                if input_path == "-" and location.startswith(replay):
+                    location = input_path + location[len(replay) :]
+                read_count += 1
+                record = adapter.parse(raw, location)
+                if not index.add_unique(record.record_id):
+                    raise DataError(
+                        "duplicate_record_id",
+                        f"Duplicate record ID {record.record_id!r}",
+                        location,
+                    )
+                transformed, drop_index = apply_rules(record, rules)
+                if transformed is None:
+                    dropped[drop_index] += 1
+                    continue
+                validate_record(transformed)
+                writer.write(adapter.serialize(transformed))
+                written_count += 1
     return {
         "read_count": read_count,
         "written_count": written_count,

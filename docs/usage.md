@@ -16,30 +16,33 @@ datautil --help
 
 Use `python -m pip install .` in a new environment. The current distribution name is `datautil-llm-dev`; the installed command is `datautil`.
 
-## Command groups
+## Commands
 
-| Group | Available actions |
+| Command | Purpose |
 |---|---|
-| `format` | `list`, `detect`, `convert` |
-| `analyze` | `inspect`, `validate`, `summary`, `repetition`, `labels`, `classify` |
-| `prepare` | `clean`, `dedup scan`, `dedup apply`, `sample`, `split`, `build` |
-| `pipeline` | `run` |
+| `check` | Single-pass validation, conversation summary, and intra-sample repetition diagnostics (`--only`, `--sample`, `--to`, `--json`, `-o`) |
+| `convert` | Convert JSON/JSONL/Parquet storage and record formats (`--detect`, `--list-formats`) |
+| `clean` | Apply YAML cleaning/filtering rules (`--rules`) or built-in presets (`--preset sft-anti-repetition`) |
+| `dedup` | One-step conversation deduplication (or `--scan-only` / `--apply-groups` for review) |
+| `sample` | Deterministic seeded conversation sampling |
+| `split` | Train/test split with optional `--groups` leakage protection |
+| `label` | External OpenAI-compatible model labeling, or `--stats` over existing label files |
+| `pretrain` | Pretraining corpus workflows (`pretrain build`, `pretrain index`) |
+| `run` | Execute a multi-step YAML pipeline |
 
-Use `datautil GROUP --help` or `datautil GROUP ACTION --help` for parameters. Most analysis and preparation actions process conversations across JSON, JSONL, and Parquet; `prepare build` processes documents across the same backends. Perplexity scoring, benchmark contamination scanning, and standalone pipeline validation remain planned and are not registered as CLI actions.
+Use `datautil COMMAND --help` for parameters. All previous grouped commands (`format list|detect|convert`, `analyze inspect|validate|summary|repetition|labels|classify`, `prepare clean|dedup|sample|split|build|pretrain-index`, `pipeline run`) and older flat spellings (`formats`, `detect`, `inspect`, `validate`, `analyze`, `stats`, `classify`, `pretrain run`) remain supported aliases for backward compatibility.
 
-The flat spellings remain callable aliases: `formats` maps to `format list`, `detect` and `convert` to `format detect` and `format convert`; `inspect`, `validate`, `analyze`, `stats`, and `classify` map to the corresponding `analyze` actions, with `analyze` becoming `analyze summary` and `stats` becoming `analyze labels`. `clean`, `dedup`, `sample`, and `split` map to `prepare`; `pretrain run` maps to `prepare build`; `run` maps to `pipeline run`. The removed `transform` spelling is not supported. `datautil analyze --help` now lists the group; use `datautil analyze summary --help` for summary parameters.
-
-## Detect, inspect, and validate
+## Check, detect, and validate
 
 ```bash
-datautil format list
-datautil format detect openai.jsonl
-datautil analyze inspect openai.jsonl --sample 1000
-datautil analyze validate openai.jsonl --from openai-messages
-datautil analyze validate openai-tools.jsonl --from openai-messages --to sharegpt
+datautil convert --list-formats
+datautil convert openai.jsonl --detect
+datautil check openai.jsonl --sample 1000
+datautil check openai.jsonl --from openai-messages --to sharegpt --json
+datautil check openai.jsonl --only repetition -o /tmp/flagged.jsonl
 ```
 
-`format detect` identifies a likely format. `analyze inspect` summarizes fields, roles, and issues. `analyze validate` checks source records; `--to` also checks whether the target format can represent them. The last command reports `lossy_conversion` if the input has tool calls or thinking that ShareGPT cannot represent. Configurable `--checks` rules are planned but are not available yet; see the [design document](design.md).
+`check` scans the dataset in a single streaming pass to validate structure and duplicate IDs, compute conversation statistics, and flag intra-sample repetition, trailing loops, malformed `<think>` blocks, unclosed code fences, and consecutive tool loops. Pass `--only validate,summary,repetition` to run a subset, `--sample N` to check only the first `N` records, and `--to FORMAT` to check target compatibility. Legacy `analyze inspect`, `analyze validate`, `analyze summary`, and `analyze repetition` remain available.
 
 Validation continues after malformed JSONL rows and detects duplicate record IDs across the file. It retains 1,000 issue details by default; `--max-errors N` changes that limit while `issue_count` keeps the full count. A duplicate ID issue includes the first occurrence's location. A malformed JSON array may still stop the scan because its record boundary cannot always be recovered.
 
@@ -159,37 +162,39 @@ datautil analyze summary openai-tools.jsonl -o /tmp/analysis.jsonl --report /tmp
 
 By default, `analyze summary` prints ASCII percentage charts. Role percentages use the number of messages as their denominator; thinking and tool-use coverage use the number of conversations. `-o` writes one row per conversation, `--report` saves the summary, and `--json` prints the summary as JSON. Text length is the sum of all message `content` character counts in a conversation.
 
-To diagnose intra-sample repetition, trailing loops, malformed `<think>` blocks, unclosed Markdown code fences, and consecutive repeated tool calls in SFT datasets:
+To diagnose and clean intra-sample repetition, trailing loops, malformed `<think>` blocks, unclosed Markdown code fences, and consecutive repeated tool calls in SFT datasets:
 
 ```bash
-datautil analyze repetition sft.jsonl --from openai-messages
-datautil analyze repetition sft.parquet --from openai-messages -o /tmp/flagged.jsonl
-datautil prepare clean sft.jsonl -o /tmp/cleaned.jsonl \
-  --from openai-messages --rules examples/sft-anti-repetition.yaml
+datautil check sft.jsonl
+datautil check sft.parquet --only repetition -o /tmp/flagged.jsonl
+datautil clean sft.jsonl -o /tmp/cleaned.jsonl --preset sft-anti-repetition
 ```
 
-For pretraining recipes (`prepare build`), add an opt-in `quality.repetition` block (works for Chinese, English, and code without requiring `quality.language: en`) using `max_dup_line_ratio`, `max_dup_paragraph_ratio`, `max_dup_ngram_ratio`, `max_tail_dup_ngram_ratio`, `min_compression_ratio`, `no_trailing_loop`, and `no_unclosed_code_fence`.
+For pretraining recipes (`pretrain build`), add an opt-in `quality.repetition` block (works for Chinese, English, and code without requiring `quality.language: en`) using `max_dup_line_ratio`, `max_dup_paragraph_ratio`, `max_dup_ngram_ratio`, `max_tail_dup_ngram_ratio`, `min_compression_ratio`, `no_trailing_loop`, and `no_unclosed_code_fence`.
 
-## Find and apply duplicates
+## Deduplicate conversations
 
 ```bash
-datautil prepare dedup scan openai.jsonl -o /tmp/groups.jsonl --scope conversation
-cat /tmp/groups.jsonl
-datautil prepare dedup apply openai.jsonl --groups /tmp/groups.jsonl -o /tmp/unique.jsonl --keep first
+# One-step deduplication (optionally save groups for audit or split)
+datautil dedup openai.jsonl -o /tmp/unique.jsonl --scope conversation --groups-out /tmp/groups.jsonl
+
+# Two-step review workflow
+datautil dedup openai.jsonl -o /tmp/groups.jsonl --scope conversation --scan-only
+datautil dedup openai.jsonl --apply-groups /tmp/groups.jsonl -o /tmp/unique.jsonl
 ```
 
-Use `scan` to generate candidate groups, review them, and then use `apply`. The default `--scope conversation` compares complete conversations. `--scope user` compares only user messages, so the same prompt with different answers can enter one group. Scanning finds normalized exact matches first, then uses MinHash LSH to propose near matches and exact Jaccard similarity to confirm them. LSH can still miss near duplicates.
+The default `--scope conversation` compares complete conversations. `--scope user` compares only user messages, so the same prompt with different answers can enter one group. Scanning finds normalized exact matches first, then uses MinHash LSH to propose near matches and exact Jaccard similarity to confirm them. LSH can still miss near duplicates. Legacy `dedup scan` / `dedup apply` and `prepare dedup scan` / `apply` remain supported.
 
-## Classify and summarize domains
+## Label and summarize domains
 
 Existing labels can be summarized without calling a model:
 
 ```bash
-datautil analyze labels labels.jsonl --by domain
-datautil analyze labels labels.jsonl --by usage_topic
+datautil label labels.jsonl --stats --by domain
+datautil label labels.jsonl --stats --by usage_topic
 ```
 
-In the JSON output, `domains` or `usage_topics` contains counts and `shares` contains proportions. The current release does not provide an ASCII chart for domain statistics.
+In the JSON output, `domains` or `usage_topics` contains counts and `shares` contains proportions.
 
 To label your own data, configure an endpoint compatible with OpenAI `/chat/completions`:
 
@@ -197,33 +202,33 @@ To label your own data, configure an endpoint compatible with OpenAI `/chat/comp
 export DATAUTIL_API_KEY='your-key'
 export DATAUTIL_API_BASE_URL='https://your-provider.example/v1'
 
-datautil analyze classify input.jsonl --from openai-messages --type subject \
+datautil label input.jsonl --from openai-messages --type subject \
   --sample 1000 --seed 42 --model YOUR_MODEL -o labels.jsonl
-datautil analyze labels labels.jsonl --by domain
+datautil label labels.jsonl --stats --by domain
 ```
 
-`analyze classify` requires `--sample N` or `--all`. It uses the OpenAI Python SDK to send selected conversations to the configured Chat Completions endpoint and may incur provider charges. `--type subject` assigns a domain; `--type usage` assigns a use category. Pass `--labels` to load custom labels from YAML.
+`label` requires `--sample N` or `--all` (unless `--stats` is passed). It uses the OpenAI Python SDK to send selected conversations to the configured Chat Completions endpoint and may incur provider charges. `--type subject` assigns a domain; `--type usage` assigns a use category. Pass `--labels` to load custom labels from YAML.
 
 Classification defaults to one request at a time with no retries. Pass `--workers N` for concurrent requests in deterministic input order, `--max-retries N` for exponential backoff on transient API errors, and `--resume` to reuse existing labels in `OUTPUT` and append incrementally. Its report retains at most 1,000 failure details; `issue_count` gives the full count and `issues_truncated` indicates whether details were capped.
 
 ## Clean, sample, split, and run a pipeline
 
 ```bash
-datautil prepare clean openai.jsonl -o /tmp/cleaned.jsonl \
-  --from openai-messages --rules examples/clean-rules.yaml
-datautil prepare sample openai.jsonl -o /tmp/sample.jsonl --count 5 --seed 42
-datautil prepare split openai.jsonl \
+datautil clean openai.jsonl -o /tmp/cleaned.jsonl --rules examples/clean-rules.yaml
+datautil clean openai.jsonl -o /tmp/cleaned.jsonl --preset sft-anti-repetition
+datautil sample openai.jsonl -o /tmp/sample.jsonl --count 5 --seed 42
+datautil split openai.jsonl \
   --train /tmp/train.jsonl --test /tmp/test.jsonl --test-ratio 0.1 --seed 42
 ```
 
-`prepare clean` applies YAML cleaning and filtering rules in order. `prepare sample` and `prepare split` use a seed for reproducibility. `prepare split --groups /tmp/groups.jsonl` keeps each candidate group in one partition.
+`clean` applies YAML cleaning and filtering rules (`--rules`) or a built-in preset (`--preset`) in order, inferring `--from` automatically when omitted. `sample` and `split` use a seed for reproducibility. `split --groups /tmp/groups.jsonl` keeps each candidate group in one partition.
 
-For large files, selection uses temporary SQLite indexes rather than retaining every conversation in memory. Ensure the system temporary directory has free space. `prepare sample` keeps the previous seeded selection order; `prepare split` remains deterministic but its assignments can differ from older versions that shuffled all records in memory. `prepare dedup apply` also streams its output and caps the `decisions` list in its report at 1,000 entries. `removed_count` counts unique records removed; `decision_count` counts all group decisions.
+For large files, selection uses temporary SQLite indexes rather than retaining every conversation in memory. Ensure the system temporary directory has free space. `sample` keeps the previous seeded selection order; `split` remains deterministic but its assignments can differ from older versions that shuffled all records in memory. `dedup` also streams its output and caps the `decisions` list in its report at 1,000 entries. `removed_count` counts unique records removed; `decision_count` counts all group decisions.
 
-`pipeline run` executes pipeline YAML. `@step_id` refers to an earlier step's output. `examples/prepare-pipeline.yaml` shows the configuration shape; replace its `source.jsonl` path with your input before running it:
+`run` executes pipeline YAML. `@step_id` refers to an earlier step's output (and `@step_id.groups` refers to a `dedup` step's `groups_out`). `examples/prepare-pipeline.yaml` shows the configuration shape; replace its `source.jsonl` path with your input before running it:
 
 ```bash
-datautil pipeline run path/to/pipeline.yaml
+datautil run path/to/pipeline.yaml
 ```
 
 ## Reports and exit codes

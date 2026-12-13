@@ -278,8 +278,14 @@ def dedup_apply(
 
 
 def dedup_apply_file(
-    path: str, groups_path: str, output: str, requested: str | None
+    path: str,
+    groups_path: str,
+    output: str,
+    requested: str | None,
+    *,
+    location_alias: str | None = None,
 ) -> dict[str, object]:
+    alias = path if location_alias is None else location_alias
     with (
         replayable_input(path) as replay,
         tempfile.TemporaryDirectory(prefix="datautil-apply-") as directory,
@@ -297,7 +303,7 @@ def dedup_apply_file(
             total = 0
             pos_batch: list[tuple[int, str]] = []
             for total, record in enumerate(
-                read_records(replay, source, id_index=index, location_alias=path), 1
+                read_records(replay, source, id_index=index, location_alias=alias), 1
             ):
                 pos_batch.append((total, record.record_id))
                 if len(pos_batch) >= 4096:
@@ -373,7 +379,7 @@ def dedup_apply_file(
                 position = 0
                 for position, record in enumerate(
                     read_records(
-                        replay, source, check_duplicate_ids=False, location_alias=path
+                        replay, source, check_duplicate_ids=False, location_alias=alias
                     ),
                     1,
                 ):
@@ -407,3 +413,48 @@ def dedup_apply_file(
             }
         finally:
             index.close()
+
+
+def dedup_file(
+    path: str,
+    output: str,
+    requested: str | None = None,
+    *,
+    threshold: float = 0.8,
+    scope: str = "conversation",
+    groups_output: str | None = None,
+) -> dict[str, Any]:
+    """Scan duplicate groups and immediately write deduplicated records."""
+    scan_stats: dict[str, Any] = {}
+    with (
+        replayable_input(path) as replay,
+        tempfile.TemporaryDirectory(prefix="datautil-dedup-") as directory,
+    ):
+        source = source_format(replay, requested)
+        index = DiskIndex(directory)
+        try:
+            groups = dedup_scan(
+                read_records(replay, source, id_index=index, location_alias=path),
+                threshold,
+                scope=scope,
+                stats=scan_stats,
+            )
+        finally:
+            index.close()
+        groups_path = groups_output or str(Path(directory) / "groups.jsonl")
+        with output_writer(groups_path, "jsonl") as writer:
+            for group in groups:
+                writer.write(group)
+        apply_stats = dedup_apply_file(
+            replay, groups_path, output, source, location_alias=path
+        )
+    summary: dict[str, Any] = {
+        "group_count": len(groups),
+        "threshold": threshold,
+        "output": output,
+        **scan_stats,
+        **apply_stats,
+    }
+    if groups_output:
+        summary["groups_output"] = groups_output
+    return summary
