@@ -53,6 +53,28 @@ class RepetitionTests(DatautilTestCase):
             self.assertLessEqual(metrics.duplicate_line_ratio, 0.05, sample)
             self.assertLessEqual(metrics.duplicate_ngram_ratio, 0.05, sample)
 
+    def test_markdown_and_latex_delimiters_do_not_inflate_dup_ratios(self):
+        structured = (
+            "### 1. 定义\n"
+            "基因表达是指基因指导合成功能性产物的过程。\n\n"
+            "---\n\n"
+            "### 2. 数学推导\n\n"
+            "$$\n"
+            "x_1 + x_2 = 10\n"
+            "$$\n\n"
+            "---\n\n"
+            "### 3. 进一步化简\n\n"
+            "$$\n"
+            "y = 2x + 3\n"
+            "$$\n\n"
+            "---\n\n"
+            "### 4. 结论\n"
+            "综合上述步骤可得最终解析解。\n"
+        )
+        metrics = measure_text_repetition(structured)
+        self.assertEqual(metrics.duplicate_line_ratio, 0.0)
+        self.assertEqual(metrics.duplicate_paragraph_ratio, 0.0)
+
     def test_trailing_loop_detects_exact_and_mid_period_cutoff(self):
         zh_loop = (
             "前面是一段正常的分析内容，我们先检查输入参数是否正确。\n"
