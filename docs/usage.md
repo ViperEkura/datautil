@@ -21,7 +21,7 @@ Use `python -m pip install .` in a new environment. The current distribution nam
 | Group | Available actions |
 |---|---|
 | `format` | `list`, `detect`, `convert` |
-| `analyze` | `inspect`, `validate`, `summary`, `labels`, `classify` |
+| `analyze` | `inspect`, `validate`, `summary`, `repetition`, `labels`, `classify` |
 | `prepare` | `clean`, `dedup scan`, `dedup apply`, `sample`, `split`, `build` |
 | `pipeline` | `run` |
 
@@ -158,6 +158,17 @@ datautil analyze summary openai-tools.jsonl -o /tmp/analysis.jsonl --report /tmp
 ```
 
 By default, `analyze summary` prints ASCII percentage charts. Role percentages use the number of messages as their denominator; thinking and tool-use coverage use the number of conversations. `-o` writes one row per conversation, `--report` saves the summary, and `--json` prints the summary as JSON. Text length is the sum of all message `content` character counts in a conversation.
+
+To diagnose intra-sample repetition, trailing loops, malformed `<think>` blocks, unclosed Markdown code fences, and consecutive repeated tool calls in SFT datasets:
+
+```bash
+datautil analyze repetition sft.jsonl --from openai-messages
+datautil analyze repetition sft.parquet --from openai-messages -o /tmp/flagged.jsonl
+datautil prepare clean sft.jsonl -o /tmp/cleaned.jsonl \
+  --from openai-messages --rules examples/sft-anti-repetition.yaml
+```
+
+For pretraining recipes (`prepare build`), add an opt-in `quality.repetition` block (works for Chinese, English, and code without requiring `quality.language: en`) using `max_dup_line_ratio`, `max_dup_paragraph_ratio`, `max_dup_ngram_ratio`, `max_tail_dup_ngram_ratio`, `min_compression_ratio`, `no_trailing_loop`, and `no_unclosed_code_fence`.
 
 ## Find and apply duplicates
 

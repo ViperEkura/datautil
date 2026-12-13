@@ -26,6 +26,7 @@ datautil
 │   ├── inspect INPUT
 │   ├── validate INPUT [--from FORMAT] [--to FORMAT]
 │   ├── summary INPUT [--json] [-o RECORDS.jsonl]
+│   ├── repetition INPUT [-o FLAGGED.jsonl]
 │   ├── labels LABELS.jsonl [--by domain|usage_topic]
 │   └── classify INPUT (--sample N | --all) -o LABELS.jsonl
 ├── prepare
@@ -197,7 +198,7 @@ Each stage commits independent binary shards and a completion marker. Relaunch w
 
 ## Configurable processing
 
-`datautil prepare clean` applies a versioned YAML rule list in order. Supported operations are `trim_content`, `collapse_whitespace`, `replace_text`, `drop_empty_messages`, and `keep_if`. `keep_if` combines `min_messages`, `max_messages`, `min_chars`, `max_chars`, `roles_all`, and `roles_any` with AND. Records failing a condition are dropped and counted by rule; remaining records are validated before output. See [`examples/clean-rules.yaml`](examples/clean-rules.yaml).
+`datautil prepare clean` applies a versioned YAML rule list in order. Supported operations are `trim_content`, `collapse_whitespace`, `replace_text`, `drop_empty_messages`, and `keep_if`. `keep_if` combines `min_messages`, `max_messages`, `min_chars`, `max_chars`, `max_assistant_chars`, `max_thinking_chars`, `roles_all`, `roles_any`, and intra-sample repetition/truncation guards (`max_dup_line_ratio`, `max_dup_paragraph_ratio`, `max_dup_ngram_ratio`, `max_tail_dup_ngram_ratio`, `min_compression_ratio`, `no_trailing_loop`, `no_malformed_thinking`, `no_unclosed_code_fence`, `max_repeated_tool_calls`) with AND. Records failing a condition are dropped and counted by rule; remaining records are validated before output. See [`examples/clean-rules.yaml`](examples/clean-rules.yaml) and [`examples/sft-anti-repetition.yaml`](examples/sft-anti-repetition.yaml). Run `datautil analyze repetition INPUT` to diagnose intra-sample loops, truncation, and template opening concentration before filtering.
 
 For a complete workflow, [`examples/prepare-pipeline.yaml`](examples/prepare-pipeline.yaml) places rules inline before a deterministic sample step:
 
@@ -208,4 +209,4 @@ datautil pipeline run examples/prepare-pipeline.yaml
 Pipeline paths resolve relative to the YAML file, and `@step_id` refers to an earlier output. A clean step can use either inline `rules: [...]` or `rules: path/to/rules.yaml`. Only built-in operations are allowed; YAML cannot invoke arbitrary code or shell commands.
 
 Reports are JSONL files with one summary object. Exit codes: 0 success, 1 data/operation error, 2 CLI argument error, 3 I/O error.
-Read-only summaries from `format detect`, `analyze inspect`, `analyze validate`, and `analyze labels` print JSON to stdout. `analyze summary` prints ASCII charts by default and JSON with `--json`. Commands that write a dataset or per-record artifact print their summary to stderr.
+Read-only summaries from `format detect`, `analyze inspect`, `analyze validate`, `analyze repetition` (without `-o`), and `analyze labels` print JSON to stdout. `analyze summary` prints ASCII charts by default and JSON with `--json`. Commands that write a dataset or per-record artifact print their summary to stderr.

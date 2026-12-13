@@ -26,6 +26,7 @@ from datautil.conversation.classification import OpenAICompatibleClassifier, loa
 from datautil.conversation.dedup import dedup_apply_file, dedup_scan
 from datautil.conversation.formats import use_profiles
 from datautil.conversation.reader import read_records, replayable_input, source_format
+from datautil.conversation.repetition import analyze_dataset_repetition
 from datautil.conversation.sampling import sample_file, split_file
 from datautil.conversation.transform import (
     load_rules,
@@ -341,6 +342,37 @@ def _execute(
         result = analyze_dataset(args.input, args.output, args.source_format)
         _report(args, result, to_stdout=args.output is None)
         return 0
+    if args.command == "repetition":
+        for name in (
+            "max_dup_line_ratio",
+            "max_dup_paragraph_ratio",
+            "max_dup_ngram_ratio",
+            "max_tail_dup_ngram_ratio",
+        ):
+            val = getattr(args, name)
+            if not (0 <= val <= 1):
+                raise DataError("invalid_argument", f"{name} must be in [0, 1]")
+        if not (0 < args.min_compression_ratio <= 1):
+            raise DataError(
+                "invalid_argument", "min_compression_ratio must be in (0, 1]"
+            )
+        if args.max_repeated_tool_calls < 1:
+            raise DataError(
+                "invalid_argument", "max_repeated_tool_calls must be positive"
+            )
+        result = analyze_dataset_repetition(
+            args.input,
+            args.output,
+            args.source_format,
+            max_dup_line_ratio=args.max_dup_line_ratio,
+            max_dup_paragraph_ratio=args.max_dup_paragraph_ratio,
+            max_dup_ngram_ratio=args.max_dup_ngram_ratio,
+            max_tail_dup_ngram_ratio=args.max_tail_dup_ngram_ratio,
+            min_compression_ratio=args.min_compression_ratio,
+            max_repeated_tool_calls=args.max_repeated_tool_calls,
+        )
+        _report(args, result, to_stdout=args.output is None)
+        return 0
     if args.command == "validate":
         result = validate(
             args.input, args.source_format, args.target_format, "skip", args.max_errors
@@ -521,10 +553,12 @@ def execute(
         outcome.exit_code = _execute(args, outcome, on_step, profiles)
     for key in ("output", "train", "test"):
         value = getattr(args, key, None)
-        if value and not (args.command == "analyze" and key == "output"):
+        if value and not (
+            args.command in {"analyze", "repetition"} and key == "output"
+        ):
             outcome.datasets[key] = str(value)
     if getattr(args, "report", None):
         outcome.reports["report"] = args.report
-    if args.command == "analyze" and getattr(args, "output", None):
+    if args.command in {"analyze", "repetition"} and getattr(args, "output", None):
         outcome.reports["output"] = args.output
     return outcome
