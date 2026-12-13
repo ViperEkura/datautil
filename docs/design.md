@@ -4,43 +4,35 @@ This document describes the current architecture and planned extensions. Status 
 
 ## CLI command system
 
-The CLI exposes four groups based on operation: `format`, `analyze`,
-`prepare`, and `pipeline`. Flat spellings remain compatible aliases.
-The implemented command tree is:
+The CLI exposes nine concise top-level commands focused on common single-file
+workflows, with pretraining workflows isolated under `pretrain`. Previous
+four-group spellings (`format`, `analyze`, `prepare`, `pipeline`) and older
+flat aliases remain supported through `application/routing.py`:
 
 ```text
 datautil
-├── format
-│   ├── list
-│   ├── detect INPUT
-│   └── convert INPUT -o OUTPUT [--from FORMAT] [--to FORMAT]
-├── analyze
-│   ├── inspect INPUT
-│   ├── validate INPUT [--to FORMAT]
-│   ├── summary INPUT [--json]
-│   ├── labels LABELS.jsonl [--by domain|usage_topic]
-│   └── classify INPUT (--sample N | --all) -o LABELS.jsonl
-├── prepare
-│   ├── clean INPUT -o OUTPUT --from FORMAT --rules RULES.yaml
-│   ├── dedup
-│   │   ├── scan INPUT -o GROUPS.jsonl
-│   │   └── apply INPUT --groups GROUPS.jsonl -o OUTPUT --keep first
-│   ├── sample INPUT -o OUTPUT --count N
-│   ├── split INPUT --train TRAIN --test TEST
-│   └── build RECIPE.yaml
-└── pipeline
-    └── run PIPELINE.yaml
+├── check INPUT [--only validate,summary,repetition] [--sample N] [--json] [-o FLAGGED.jsonl]
+├── convert [INPUT] [-o OUTPUT] [--from FORMAT] [--to FORMAT] [--detect] [--list-formats]
+├── clean INPUT -o OUTPUT (--rules RULES.yaml | --preset sft-anti-repetition)
+├── dedup INPUT -o OUTPUT [--scan-only | --apply-groups GROUPS] [--groups-out GROUPS]
+├── sample INPUT -o OUTPUT --count N
+├── split INPUT --train TRAIN --test TEST
+├── label INPUT (--sample N | --all) -o LABELS.jsonl | --stats
+├── pretrain
+│   ├── build RECIPE.yaml
+│   └── index --manifest MANIFEST.json --output DIR --profile astrai-100b
+└── run PIPELINE.yaml
 ```
 
 JSON, JSONL, and Parquet are shared storage backends. Record formats are
-OpenAI messages, ShareGPT, Alpaca, document, and YAML mappings. `format
-convert` accepts every storage/record combination and also raw records
-when both `--from` and `--to` are omitted. Existing conversation analysis
-and preparation operations reuse these backends; `prepare build` composes
-document field mappings with them. Standalone document inspection,
-validation, and reviewable document/paragraph dedup remain planned, as do
-`analyze score`, `analyze contamination scan`, and `pipeline validate`.
-Help registers only implemented actions.
+OpenAI messages, ShareGPT, Alpaca, document, and YAML mappings. `convert`
+accepts every storage/record combination and also raw records when both
+`--from` and `--to` are omitted. Existing conversation analysis and preparation
+operations reuse these backends; `pretrain build` composes document field
+mappings with them. Standalone document inspection, validation, and reviewable
+document/paragraph dedup remain planned, as do `analyze score`,
+`analyze contamination scan`, and `pipeline validate`. Help registers only
+implemented primary actions.
 
 ### Storage and record composition
 

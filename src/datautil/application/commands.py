@@ -22,20 +22,22 @@ from datautil.common.index import DiskIndex
 from datautil.common.io import container_for, iter_raw, output_writer
 from datautil.common.storage import STORAGE_BACKENDS
 from datautil.conversation.analysis import analyze_dataset
+from datautil.conversation.check import check_dataset, parse_check_sections
 from datautil.conversation.classification import OpenAICompatibleClassifier, load_labels
-from datautil.conversation.dedup import dedup_apply_file, dedup_scan
+from datautil.conversation.dedup import dedup_apply_file, dedup_file, dedup_scan
 from datautil.conversation.formats import use_profiles
 from datautil.conversation.reader import read_records, replayable_input, source_format
 from datautil.conversation.repetition import analyze_dataset_repetition
 from datautil.conversation.sampling import sample_file, split_file
 from datautil.conversation.transform import (
+    load_preset_rules,
     load_rules,
     transform_dataset,
     validate_rules,
 )
 from datautil.conversation.validation import inspect, validate
 from datautil.pretrain.runner import run_recipe
-from datautil.terminal import render_analysis
+from datautil.terminal import render_analysis, render_check
 
 
 def _input_hash(path: str) -> str | None:
@@ -294,14 +296,13 @@ def _execute(
         args: argparse.Namespace, summary: dict[str, Any], *, to_stdout: bool = False
     ) -> None:
         outcome.summary = make_report(args, summary)
-        outcome.messages.append(
-            (
-                "stdout" if to_stdout else "stderr",
-                render_analysis(outcome.summary)
-                if args.command == "analyze" and not args.json
-                else json.dumps(outcome.summary, ensure_ascii=False, sort_keys=True),
-            )
-        )
+        if args.command == "analyze" and not args.json:
+            rendered = render_analysis(outcome.summary)
+        elif args.command == "check" and not args.json:
+            rendered = render_check(outcome.summary)
+        else:
+            rendered = json.dumps(outcome.summary, ensure_ascii=False, sort_keys=True)
+        outcome.messages.append(("stdout" if to_stdout else "stderr", rendered))
 
     if args.command == "formats":
         outcome.summary = {
@@ -337,6 +338,27 @@ def _execute(
         outcome.messages.append(
             ("stdout", json.dumps(outcome.summary, ensure_ascii=False))
         )
+        return 0
+    if args.command == "check":
+        sections = parse_check_sections(args.only)
+        result = check_dataset(
+            args.input,
+            source=args.source_format,
+            target=args.target_format,
+            sections=sections,
+            sample=args.sample,
+            max_errors=args.max_errors,
+            output_path=args.output,
+            max_dup_line_ratio=args.max_dup_line_ratio,
+            max_dup_paragraph_ratio=args.max_dup_paragraph_ratio,
+            max_dup_ngram_ratio=args.max_dup_ngram_ratio,
+            max_tail_dup_ngram_ratio=args.max_tail_dup_ngram_ratio,
+            min_compression_ratio=args.min_compression_ratio,
+            max_repeated_tool_calls=args.max_repeated_tool_calls,
+        )
+        _report(args, result, to_stdout=args.output is None)
+        if "validation" in result and result["validation"]["issue_count"]:
+            return 1
         return 0
     if args.command == "analyze":
         result = analyze_dataset(args.input, args.output, args.source_format)
@@ -398,11 +420,13 @@ def _execute(
             document = json.loads(args.rules_json) if args.rules_json else None
         except json.JSONDecodeError as exc:
             raise DataError("invalid_rules", str(exc)) from exc
-        rules = (
-            validate_rules(document, "pipeline")
-            if document is not None
-            else load_rules(args.rules)
-        )
+        preset = getattr(args, "preset", None)
+        if preset:
+            rules = load_preset_rules(preset)
+        elif document is not None:
+            rules = validate_rules(document, "pipeline")
+        else:
+            rules = load_rules(args.rules)
         result = transform_dataset(args.input, args.output, args.source_format, rules)
         result["rule_count"] = len(rules)
         result["rules_sha256"] = hashlib.sha256(
@@ -410,6 +434,8 @@ def _execute(
                 rules, ensure_ascii=False, sort_keys=True, separators=(",", ":")
             ).encode("utf-8")
         ).hexdigest()
+        if preset:
+            result["preset"] = preset
         _report(args, result)
         return 0
     if args.command == "dedup":
@@ -444,11 +470,23 @@ def _execute(
                     **scan_stats,
                 },
             )
-        else:
+        elif args.dedup_command == "apply":
             _report(
                 args,
                 dedup_apply_file(
                     args.input, args.groups, args.output, args.source_format
+                ),
+            )
+        else:
+            _report(
+                args,
+                dedup_file(
+                    args.input,
+                    args.output,
+                    args.source_format,
+                    threshold=args.threshold,
+                    scope=args.scope,
+                    groups_output=getattr(args, "groups_out", None),
                 ),
             )
         return 0
@@ -554,11 +592,13 @@ def execute(
     for key in ("output", "train", "test"):
         value = getattr(args, key, None)
         if value and not (
-            args.command in {"analyze", "repetition"} and key == "output"
+            args.command in {"analyze", "repetition", "check"} and key == "output"
         ):
             outcome.datasets[key] = str(value)
     if getattr(args, "report", None):
         outcome.reports["report"] = args.report
-    if args.command in {"analyze", "repetition"} and getattr(args, "output", None):
+    if args.command in {"analyze", "repetition", "check"} and getattr(
+        args, "output", None
+    ):
         outcome.reports["output"] = args.output
     return outcome

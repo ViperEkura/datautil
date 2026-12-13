@@ -17,13 +17,16 @@ from datautil.common.errors import DataError
 
 _ALLOWED_PIPELINE_OPERATIONS = frozenset(
     {
+        "check",
         "validate",
         "convert",
         "clean",
         "analyze",
         "repetition",
+        "dedup",
         "dedup scan",
         "dedup apply",
+        "label",
         "classify",
         "stats",
         "sample",
@@ -37,6 +40,8 @@ _PATH_KEYS = frozenset(
         "train",
         "test",
         "groups",
+        "groups_out",
+        "apply_groups",
         "report",
         "labels",
         "taxonomy",
@@ -167,13 +172,17 @@ class PipelineRunner:
 
             step_datasets: dict[str, str] = {}
             step_reports: dict[str, str] = {}
-            if operation in {"analyze", "repetition"} and "output" in step:
+            if operation in {"analyze", "repetition", "check"} and "output" in step:
                 step_reports[identifier] = _resolve_path(base, step["output"])
             elif "output" in step:
                 step_datasets[identifier] = _resolve_path(base, step["output"])
             elif "train" in step:
                 step_datasets[identifier + ".train"] = _resolve_path(base, step["train"])
                 step_datasets[identifier + ".test"] = _resolve_path(base, step["test"])
+            if "groups_out" in step:
+                step_datasets[identifier + ".groups"] = _resolve_path(
+                    base, step["groups_out"]
+                )
             if "report" in step:
                 step_reports[identifier] = _resolve_path(base, step["report"])
 
