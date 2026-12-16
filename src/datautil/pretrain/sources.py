@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
 
-from datautil.common.io import iter_raw, output_writer
+from datautil.common.storage import iter_raw, output_writer
 from datautil.common.storage import storage_for
 from datautil.pretrain.formats import DocumentFormatAdapter
 from datautil.pretrain.formats import validate_fields as validate_fields

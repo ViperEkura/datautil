@@ -406,19 +406,3 @@ def processing_order(files):
     return sorted(
         enumerate(files), key=lambda pair: (3 - tier(pair[1]["category"]), pair[0])
     )
-
-
-def run(args):
-    from datautil.pretrain.manifest_pipeline import run as run_pipeline
-
-    return run_pipeline(args)
-
-
-def main():
-    from datautil.pretrain.manifest_pipeline import main as pipeline_main
-
-    pipeline_main()
-
-
-if __name__ == "__main__":
-    main()

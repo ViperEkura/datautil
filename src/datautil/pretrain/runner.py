@@ -14,7 +14,7 @@ from typing import Any
 
 from datautil.common.errors import DataError
 from datautil.common.hashing import file_sha256
-from datautil.common.io import output_writer
+from datautil.common.storage import output_writer
 from datautil.pretrain.dedup import DocumentDedupIndex
 from datautil.pretrain.model import DocumentRecord
 from datautil.pretrain.quality import document_quality_issues

@@ -11,7 +11,7 @@ import yaml
 
 from datautil.common.errors import DataError
 from datautil.common.index import DiskIndex
-from datautil.common.io import container_for, iter_raw, output_writer
+from datautil.common.storage import storage_for, iter_raw, output_writer
 from datautil.conversation.formats import ADAPTERS, validate_record
 from datautil.conversation.model import Conversation, DatasetRecord, Message
 from datautil.conversation.reader import (
@@ -372,7 +372,7 @@ def apply_rules(
                 if (
                     not message.content
                     and not message.tool_calls
-                    and not message.thinking
+                    and not message.reasoning_content
                 ):
                     changed = True
                     continue
@@ -397,7 +397,7 @@ def apply_rules(
                         message.tool_calls,
                         message.tool_call_id,
                         message.name,
-                        message.thinking,
+                        message.reasoning_content,
                     )
                 )
             else:
@@ -427,10 +427,10 @@ def transform_dataset(
     ):
         resolved_format = resolve_source_format(replay, source_format)
         adapter = ADAPTERS[resolved_format]
-        input_container = container_for(
+        input_container = storage_for(
             replay, "auto", getattr(adapter, "storage_hint", None)
         )
-        output_container = container_for(
+        output_container = storage_for(
             output_path, "auto", getattr(adapter, "storage_hint", None)
         )
         read_count = written_count = 0
@@ -461,5 +461,5 @@ def transform_dataset(
         "read_count": read_count,
         "written_count": written_count,
         "dropped_count": read_count - written_count,
-        "dropped_by_rule": {str(index): count for index, count in dropped.items()},
+        "drop_reasons": {str(index): count for index, count in dropped.items()},
     }

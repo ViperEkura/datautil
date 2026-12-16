@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 
 from datautil.application.commands import execute
 from datautil.application.datasets import RecordFormats, load_dataset_profiles
-from datautil.application.parser import _parser
+from datautil.application.parser import build_parser
 from datautil.application.results import CommandSpec
 from datautil.cli import main
 
@@ -35,14 +35,22 @@ class ArchitectureTests(DatautilTestCase):
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(
-                    main(["format", "list", "--format-config", str(profile)]), 0
+                    main(
+                        [
+                            "convert",
+                            "--formats",
+                            "--format-config",
+                            str(profile),
+                        ]
+                    ),
+                    0,
                 )
             names = {item["name"] for item in json.loads(output.getvalue())["formats"]}
             self.assertIn(present, names)
             self.assertNotIn(absent, names)
         output = io.StringIO()
         with redirect_stdout(output):
-            self.assertEqual(main(["formats"]), 0)
+            self.assertEqual(main(["convert", "--formats"]), 0)
         names = {item["name"] for item in json.loads(output.getvalue())["formats"]}
         self.assertNotIn("profile-one", names)
         self.assertNotIn("profile-two", names)
@@ -53,7 +61,7 @@ class ArchitectureTests(DatautilTestCase):
         write_jsonl(
             source, [{"id": "a", "messages": [{"role": "user", "content": "Hi"}]}]
         )
-        parsed = _parser().parse_args(
+        parsed = build_parser().parse_args(
             ["convert", str(source), "-o", str(output), "--to", "openai-messages"]
         )
         result = execute(CommandSpec(parsed.command, vars(parsed)))
@@ -71,9 +79,9 @@ class ArchitectureTests(DatautilTestCase):
         )
         write_jsonl(labels, [{"record_id": "ok", "domain": "test"}])
         config.write_text(
-            "steps:\n  - id: first\n    command: stats\n"
-            "    input: labels.jsonl\n    by: domain\n"
-            "  - id: check\n    command: validate\n"
+            "steps:\n  - id: first\n    command: label\n"
+            "    input: labels.jsonl\n    stats: true\n    by: domain\n"
+            "  - id: check\n    command: check\n    only: validate\n    json: true\n"
             "    input: bad.jsonl\n    from: openai-messages\n"
             "  - id: later\n    command: convert\n    input: bad.jsonl\n"
             "    output: later.jsonl\n    from: openai-messages\n"
@@ -83,8 +91,8 @@ class ArchitectureTests(DatautilTestCase):
         output = io.StringIO()
         with redirect_stderr(io.StringIO()), redirect_stdout(output):
             self.assertEqual(main(["run", str(config)]), 1)
-        self.assertIn('"command": "stats"', output.getvalue())
-        self.assertIn('"command": "validate"', output.getvalue())
+        self.assertIn('"command": "label"', output.getvalue())
+        self.assertIn('"command": "check"', output.getvalue())
         self.assertFalse(later.exists())
 
     def test_dependency_direction(self):
@@ -157,10 +165,10 @@ class ArchitectureTests(DatautilTestCase):
             encoding="utf-8",
         )
         out_dir = self.root / "idx"
-        parsed = _parser().parse_args(
+        parsed = build_parser().parse_args(
             [
-                "prepare",
-                "pretrain-index",
+                "pretrain",
+                "index",
                 "--manifest",
                 str(manifest),
                 "--output",
@@ -175,3 +183,41 @@ class ArchitectureTests(DatautilTestCase):
             result = execute(CommandSpec(parsed.command, vars(parsed)))
         self.assertEqual(result.exit_code, 0)
         self.assertIsInstance(result.datasets["output"], str)
+    def test_source_files_stay_bounded_and_legacy_modules_are_gone(self):
+        package = Path(__file__).resolve().parents[1] / "src" / "datautil"
+        files = sorted(package.rglob("*.py"))
+        sizes = {path.relative_to(package).as_posix(): len(path.read_text(encoding="utf-8").splitlines()) for path in files}
+        self.assertLessEqual(max(sizes.values()), 700, max(sizes, key=sizes.get))
+        removals = {
+            "application/routing.py",
+            "application/commands.py",
+            "common/io.py",
+            "conversation/transform.py",
+            "conversation/contamination.py",
+            "conversation/validation.py",
+            "pretrain/manifest_pipeline.py",
+            "pretrain/manifest_index.py",
+        }
+        self.assertFalse(removals & set(sizes))
+        present = {path.relative_to(package).as_posix() for path in files}
+        for name in (
+            "pretrain/index.py",
+            "pretrain/staged/__init__.py",
+            "pretrain/staged/run.py",
+            "pretrain/staged/verify.py",
+            "pretrain/staged/extract.py",
+            "application/operations.py",
+            "application/reports.py",
+        ):
+            self.assertIn(name, present)
+
+    def test_text_api_imports_are_public(self):
+        package = Path(__file__).resolve().parents[1] / "src" / "datautil"
+        for path in package.rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and (node.module or "") == "datautil.conversation.text":
+                    self.assertTrue(
+                        all(alias.name[0] != "_" for alias in node.names),
+                        path,
+                    )

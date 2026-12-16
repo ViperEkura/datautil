@@ -9,7 +9,7 @@ from openai import APIError, OpenAI
 
 from datautil.common.errors import DataError
 from datautil.conversation.model import DatasetRecord
-from datautil.conversation.text import _text
+from datautil.conversation.text import record_text
 
 DEFAULT_SUBJECT_LABELS = {
     "code": "Programming, software engineering, debugging, and code tools",
@@ -126,7 +126,7 @@ class OpenAICompatibleClassifier:
             "temperature": 0,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": _text(record)},
+                {"role": "user", "content": record_text(record)},
             ],
         }
         attempt = 0

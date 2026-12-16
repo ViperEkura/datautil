@@ -1,4 +1,4 @@
-"""Grouped CLI execution, aliases, and pipeline artifact contracts."""
+"""Canonical command execution and pipeline artifact contracts."""
 
 import io
 from contextlib import redirect_stderr
@@ -7,14 +7,14 @@ import yaml
 from support import DatautilTestCase, write_jsonl
 
 from datautil.application.commands import execute
-from datautil.application.parser import _parser
+from datautil.application.parser import build_parser
 from datautil.application.results import CommandSpec
 from datautil.cli import main
-from datautil.common.io import iter_raw
+from datautil.common.storage import iter_raw
 
 
 class CommandGroupTests(DatautilTestCase):
-    def test_grouped_pipeline_keeps_dataset_and_analysis_outputs_distinct(self):
+    def test_pipeline_keeps_dataset_and_analysis_outputs_distinct(self):
         source = self.root / "source.jsonl"
         write_jsonl(
             source, [{"instruction": "  Hi  ", "input": "", "output": "  Hello  "}]
@@ -27,7 +27,7 @@ class CommandGroupTests(DatautilTestCase):
                     "steps": [
                         {
                             "id": "converted",
-                            "command": "format convert",
+                            "command": "convert",
                             "input": "source.jsonl",
                             "output": "converted.jsonl",
                             "from": "alpaca",
@@ -35,7 +35,7 @@ class CommandGroupTests(DatautilTestCase):
                         },
                         {
                             "id": "cleaned",
-                            "command": "prepare clean",
+                            "command": "clean",
                             "input": "@converted",
                             "output": "cleaned.jsonl",
                             "from": "openai-messages",
@@ -44,20 +44,22 @@ class CommandGroupTests(DatautilTestCase):
                         },
                         {
                             "id": "summary",
-                            "command": "analyze summary",
+                            "command": "check",
+                            "only": "summary",
                             "input": "@cleaned",
                             "output": "analysis.jsonl",
                         },
                         {
                             "id": "sampled",
-                            "command": "prepare sample",
+                            "command": "sample",
                             "input": "@cleaned",
                             "output": "sampled.jsonl",
                             "count": 1,
                         },
                         {
                             "id": "validated",
-                            "command": "analyze validate",
+                            "command": "check",
+                            "only": "validate",
                             "input": "@sampled",
                             "report": "validation.jsonl",
                         },
@@ -66,7 +68,7 @@ class CommandGroupTests(DatautilTestCase):
             ),
             encoding="utf-8",
         )
-        parsed = _parser().parse_args(["pipeline", "run", str(config)])
+        parsed = build_parser().parse_args(["run", str(config)])
         result = execute(CommandSpec(parsed.command, vars(parsed)))
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(result.reports["summary"], str(self.root / "analysis.jsonl"))
@@ -81,37 +83,43 @@ class CommandGroupTests(DatautilTestCase):
         self.assertEqual(clean_report["command"], "clean")
         self.assertEqual(clean_report["written_count"], 1)
         validation = next(iter_raw(str(self.root / "validation.jsonl")))[1]
-        self.assertEqual(validation["issue_count"], 0)
+        self.assertEqual(validation["command"], "check")
+        self.assertEqual(validation["validation"]["issue_count"], 0)
 
-    def test_flat_convert_alias_preserves_output_and_report_schema(self):
+    def test_convert_report_is_canonical(self):
         source = self.root / "source.jsonl"
         output = self.root / "converted.jsonl"
         report = self.root / "report.jsonl"
         write_jsonl(source, [{"instruction": "Hi", "input": "", "output": "Hello"}])
-        options = [
-            str(source),
-            "-o",
-            str(output),
-            "--from",
-            "alpaca",
-            "--to",
-            "openai-messages",
-            "--report",
-            str(report),
-        ]
         with redirect_stderr(io.StringIO()):
-            self.assertEqual(main(["format", "convert"] + options), 0)
-            grouped_output, grouped_report = output.read_bytes(), report.read_bytes()
-            self.assertEqual(main(["convert"] + options), 0)
-        self.assertEqual(output.read_bytes(), grouped_output)
-        self.assertEqual(report.read_bytes(), grouped_report)
+            self.assertEqual(
+                main(
+                    [
+                        "convert",
+                        str(source),
+                        "-o",
+                        str(output),
+                        "--from",
+                        "alpaca",
+                        "--to",
+                        "openai-messages",
+                        "--report",
+                        str(report),
+                    ]
+                ),
+                0,
+            )
+        payload = next(iter_raw(str(report)))[1]
+        self.assertEqual(payload["command"], "convert")
+        self.assertEqual(payload["read_count"], 1)
+        self.assertEqual(payload["written_count"], 1)
+        self.assertEqual(payload["dropped_count"], 0)
 
-    def test_grouped_classification_requires_explicit_scope(self):
+    def test_label_requires_explicit_sampling_scope(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as status:
             main(
                 [
-                    "analyze",
-                    "classify",
+                    "label",
                     "source.jsonl",
                     "-o",
                     "labels.jsonl",

@@ -1,7 +1,7 @@
 from support import DatautilTestCase, write_jsonl
 
 from datautil.cli import main
-from datautil.common.io import iter_raw
+from datautil.common.storage import iter_raw
 from datautil.conversation.dedup import dedup_apply, dedup_scan
 from datautil.conversation.reader import read_records
 from datautil.conversation.sampling import sample_records, split_records
@@ -211,10 +211,10 @@ class DedupTests(DatautilTestCase):
             main(
                 [
                     "dedup",
-                    "scan",
                     str(source),
                     "-o",
                     str(groups),
+                    "--scan",
                     "--from",
                     "openai-messages",
                     "--scope",
@@ -238,10 +238,10 @@ class DedupTests(DatautilTestCase):
         )
         self.assertIn("datasketch_version", summary)
         pipeline.write_text(
-            "steps:\n  - id: duplicates\n    command: prepare dedup scan\n    input: source.jsonl\n    output: pipeline-groups.jsonl\n    from: openai-messages\n    scope: user\n",
+            "steps:\n  - id: duplicates\n    command: dedup\n    input: source.jsonl\n    output: pipeline-groups.jsonl\n    from: openai-messages\n    scope: user\n    scan: true\n",
             encoding="utf-8",
         )
-        self.assertEqual(main(["pipeline", "run", str(pipeline)]), 0)
+        self.assertEqual(main(["run", str(pipeline)]), 0)
         self.assertEqual(
             next(iter_raw(str(self.root / "pipeline-groups.jsonl")))[1]["record_ids"],
             ["a", "b"],

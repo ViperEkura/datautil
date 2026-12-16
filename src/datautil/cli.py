@@ -6,7 +6,7 @@ import json
 import sys
 
 from datautil.application.commands import execute
-from datautil.application.parser import _parser
+from datautil.application.parser import build_parser
 from datautil.application.results import CommandResult, CommandSpec
 from datautil.common.errors import DataError
 
@@ -17,7 +17,7 @@ def _print_result(result: CommandResult) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    args = build_parser().parse_args(argv)
     try:
         result = execute(CommandSpec(args.command, vars(args)), on_step=_print_result)
         _print_result(result)

@@ -3,8 +3,8 @@ from support import DatautilTestCase, write_jsonl
 from datautil.application.pipeline import PipelineRunner
 from datautil.cli import main
 from datautil.common.errors import DataError
-from datautil.common.io import iter_raw
-from datautil.conversation.transform import validate_rules
+from datautil.common.storage import iter_raw
+from datautil.conversation.cleaning import validate_rules
 
 
 class PipelineTests(DatautilTestCase):
@@ -14,7 +14,7 @@ class PipelineTests(DatautilTestCase):
         config = self.root / "pipeline.yaml"
         write_jsonl(source, [{"instruction": "Say hi", "input": "", "output": "Hi"}])
         config.write_text(
-            f"steps:\n  - id: converted\n    command: convert\n    input: '{source.as_posix()}'\n    output: '{output.as_posix()}'\n    from: alpaca\n    to: openai-messages\n  - id: analyzed\n    command: analyze\n    input: '@converted'\n    from: openai-messages\n    output: analysis.jsonl\n",
+            f"steps:\n  - id: converted\n    command: convert\n    input: '{source.as_posix()}'\n    output: '{output.as_posix()}'\n    from: alpaca\n    to: openai-messages\n  - id: analyzed\n    command: check\n    only: summary\n    input: '@converted'\n    from: openai-messages\n    output: analysis.jsonl\n",
             encoding="utf-8",
         )
         self.assertEqual(main(["run", str(config)]), 0)
@@ -72,7 +72,7 @@ class PipelineTests(DatautilTestCase):
         self.assertEqual(len(items[0]["messages"]), 2)
         summary = next(iter_raw(str(report)))[1]
         self.assertEqual(summary["command"], "clean")
-        self.assertEqual(summary["dropped_by_rule"], {"2": 1})
+        self.assertEqual(summary["drop_reasons"], {"2": 1})
 
     def test_pipeline_inline_rules_then_sample(self):
         source = self.root / "source.jsonl"
@@ -117,13 +117,13 @@ class PipelineTests(DatautilTestCase):
         config.write_text(
             "version: 1\nsteps:\n"
             "  - id: first\n"
-            "    command: format convert\n"
+            "    command: convert\n"
             "    input: source.jsonl\n"
             "    output: step1.jsonl\n"
             "    from: alpaca\n"
             "    to: openai-messages\n"
             "  - id: broken\n"
-            "    command: prepare sample\n"
+            "    command: sample\n"
             "    input: '@first'\n"
             "    output: step2.jsonl\n"
             "    nonexistent_flag: 123\n",

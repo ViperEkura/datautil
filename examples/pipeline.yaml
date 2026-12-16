@@ -1,8 +1,14 @@
 version: 1
 steps:
-  - id: cleaned
-    command: prepare clean
+  - id: converted
+    command: convert
     input: source.jsonl
+    output: converted.jsonl
+    from: sharegpt
+    to: openai-messages
+  - id: cleaned
+    command: clean
+    input: "@converted"
     output: cleaned.jsonl
     from: openai-messages
     rules:
@@ -13,10 +19,9 @@ steps:
           min_messages: 2
           roles_all: [user, assistant]
   - id: sampled
-    command: prepare sample
+    command: sample
     input: "@cleaned"
     output: sample.jsonl
     from: openai-messages
     count: 100
     seed: 42
-

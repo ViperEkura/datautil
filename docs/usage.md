@@ -21,48 +21,51 @@ Use `python -m pip install .` in a new environment. The current distribution nam
 | Command | Purpose |
 |---|---|
 | `check` | Single-pass validation, conversation summary, and intra-sample repetition diagnostics (`--only`, `--sample`, `--to`, `--json`, `-o`) |
-| `convert` | Convert JSON/JSONL/Parquet storage and record formats (`--detect`, `--list-formats`) |
+| `convert` | Convert JSON/JSONL/Parquet storage and record formats (`--detect`, `--formats`) |
 | `clean` | Apply YAML cleaning/filtering rules (`--rules`) or built-in presets (`--preset sft-anti-repetition`) |
-| `dedup` | One-step conversation deduplication (or `--scan-only` / `--apply-groups` for review) |
+| `dedup` | One-step conversation deduplication (or `--scan` / `--apply GROUPS` for review); `--mode` selects auto/exact/near; `--scope` covers conversation, user, prompt, prompt_no_system, or response text |
+| `decontam` | Remove conversations overlapping protected evaluation references (`--references`, `--window`, `--min-reference-chars`) |
 | `sample` | Deterministic seeded conversation sampling |
 | `split` | Train/test split with optional `--groups` leakage protection |
 | `label` | External OpenAI-compatible model labeling, or `--stats` over existing label files |
 | `pretrain` | Pretraining corpus workflows (`pretrain build`, `pretrain index`) |
 | `run` | Execute a multi-step YAML pipeline |
 
-Use `datautil COMMAND --help` for parameters. All previous grouped commands (`format list|detect|convert`, `analyze inspect|validate|summary|repetition|labels|classify`, `prepare clean|dedup|sample|split|build|pretrain-index`, `pipeline run`) and older flat spellings (`formats`, `detect`, `inspect`, `validate`, `analyze`, `stats`, `classify`, `pretrain run`) remain supported aliases for backward compatibility.
+OpenAI tool calls may carry `function.arguments` either as a JSON object or as a JSON object string; object arguments are preserved through conversion, cleaning, and deduplication output.
+
+Use `datautil COMMAND --help` for parameters. Only the canonical top-level commands are accepted; legacy grouped and flat aliases have been removed.
 
 ## Check, detect, and validate
 
 ```bash
-datautil convert --list-formats
+datautil convert --formats
 datautil convert openai.jsonl --detect
 datautil check openai.jsonl --sample 1000
 datautil check openai.jsonl --from openai-messages --to sharegpt --json
 datautil check openai.jsonl --only repetition -o /tmp/flagged.jsonl
 ```
 
-`check` scans the dataset in a single streaming pass to validate structure and duplicate IDs, compute conversation statistics, and flag intra-sample repetition, trailing loops, malformed `<think>` blocks, unclosed code fences, and consecutive tool loops. Pass `--only validate,summary,repetition` to run a subset, `--sample N` to check only the first `N` records, and `--to FORMAT` to check target compatibility. Legacy `analyze inspect`, `analyze validate`, `analyze summary`, and `analyze repetition` remain available.
+`check` scans the dataset in a single streaming pass to validate structure and duplicate IDs, compute conversation statistics, and flag intra-sample repetition, trailing loops, malformed `<think>` blocks, unclosed code fences, and consecutive tool loops. Pass `--only validate,summary,repetition` to run a subset, `--sample N` to check only the first `N` records, and `--to FORMAT` to check target compatibility.
 
 Validation continues after malformed JSONL rows and detects duplicate record IDs across the file. It retains 1,000 issue details by default; `--max-errors N` changes that limit while `issue_count` keeps the full count. A duplicate ID issue includes the first occurrence's location. A malformed JSON array may still stop the scan because its record boundary cannot always be recovered.
 
 ## Convert formats
 
-Storage and record structure are separate choices. `--input-storage` and `--output-storage` accept `auto`, `json`, `jsonl`, or `parquet`. Filenames choose the backend by default. `--from` and `--to` select a record mapping such as `sharegpt`, `openai-messages`, `alpaca`, `document`, or a YAML profile. The older `--input-container` and `--output-container` flags remain aliases.
+Storage and record structure are separate choices. `--input-storage` and `--output-storage` accept `auto`, `json`, `jsonl`, or `parquet`. Filenames choose the backend by default. `--from` and `--to` select a record mapping such as `sharegpt`, `openai-messages`, `alpaca`, `document`, or a YAML profile. 
 
 Omit both record-format flags to retain raw records, including unknown schemas:
 
 ```bash
-datautil format convert input.jsonl -o output.parquet
-datautil format convert input.parquet -o output.jsonl
-datautil format convert source.data -o target.data --input-storage jsonl --output-storage parquet
+datautil convert input.jsonl -o output.parquet
+datautil convert input.parquet -o output.jsonl
+datautil convert source.data -o target.data --input-storage jsonl --output-storage parquet
 ```
 
 Use record-format flags when parsing, validating, or remapping the structure:
 
 ```bash
-datautil format convert sharegpt.jsonl -o /tmp/sharegpt-openai.jsonl --from sharegpt --to openai-messages
-datautil format convert alpaca.jsonl -o /tmp/alpaca-openai.jsonl --from alpaca --to openai-messages
+datautil convert sharegpt.jsonl -o /tmp/sharegpt-openai.jsonl --from sharegpt --to openai-messages
+datautil convert alpaca.jsonl -o /tmp/alpaca-openai.jsonl --from alpaca --to openai-messages
 ```
 
 Built-in record formats are `openai-messages`, `sharegpt`, `alpaca`, and `document`. All can be combined with any of the three storage backends. Omitting `--to` while specifying `--from` retains that record format after validation. Conversion fails when the destination cannot represent source fields; document and conversation records require an explicit semantic mapping to cross their model boundary. `.jsonl` and `.ndjson` select JSONL, `.json` selects a JSON array, and `.parquet` selects Parquet. Binary Parquet input and output also work with `-` and an explicit storage flag.
@@ -83,7 +86,7 @@ fields:
 ```
 
 ```bash
-datautil format convert web.jsonl -o documents.parquet \
+datautil convert web.jsonl -o documents.parquet \
   --format-config examples/custom-document.yaml --from web-document --to document
 ```
 
@@ -92,11 +95,11 @@ Profiles describe records independently of storage. New profiles omit `container
 Use `--format-config` for custom record layouts. The ClickHouse example reads an exported `JSONEachRow` file; it does not connect to a database:
 
 ```bash
-datautil analyze validate clickhouse-inference.jsonl \
+datautil check clickhouse-inference.jsonl --only validate \
   --format-config examples/clickhouse-inference.yaml \
   --from clickhouse-inference --to openai-messages
 
-datautil format convert clickhouse-inference.jsonl -o /tmp/clickhouse-openai.jsonl \
+datautil convert clickhouse-inference.jsonl -o /tmp/clickhouse-openai.jsonl \
   --format-config examples/clickhouse-inference.yaml \
   --from clickhouse-inference --to openai-messages
 ```
@@ -105,7 +108,7 @@ datautil format convert clickhouse-inference.jsonl -o /tmp/clickhouse-openai.jso
 
 ## Prepare pretraining documents
 
-`datautil prepare build RECIPE.yaml` composes document field mappings with JSON, JSONL, or Parquet storage. A JSONL physical line, JSON array entry, or Parquet row is one complete document, including embedded paragraph newlines.
+`datautil pretrain build RECIPE.yaml` composes document field mappings with JSON, JSONL, or Parquet storage. A JSONL physical line, JSON array entry, or Parquet row is one complete document, including embedded paragraph newlines.
 
 ```yaml
 version: 1
@@ -155,12 +158,12 @@ The repository example is [`examples/pretrain.yaml`](../examples/pretrain.yaml);
 ## Analyze conversations
 
 ```bash
-datautil analyze summary openai-tools.jsonl
-datautil analyze summary openai-tools.jsonl --json
-datautil analyze summary openai-tools.jsonl -o /tmp/analysis.jsonl --report /tmp/analysis-summary.jsonl
+datautil check openai-tools.jsonl --only summary
+datautil check openai-tools.jsonl --only summary --json
+datautil check openai-tools.jsonl --only summary -o /tmp/analysis.jsonl --report /tmp/analysis-summary.jsonl
 ```
 
-By default, `analyze summary` prints ASCII percentage charts. Role percentages use the number of messages as their denominator; thinking and tool-use coverage use the number of conversations. `-o` writes one row per conversation, `--report` saves the summary, and `--json` prints the summary as JSON. Text length is the sum of all message `content` character counts in a conversation.
+By default, `check --only summary` prints ASCII percentage charts. Role percentages use the number of messages as their denominator; thinking and tool-use coverage use the number of conversations. `-o` writes one row per conversation, `--report` saves the summary, and `--json` prints the summary as JSON. Text length is the sum of all message `content` character counts in a conversation.
 
 To diagnose and clean intra-sample repetition, trailing loops, malformed `<think>` blocks, unclosed Markdown code fences, and consecutive repeated tool calls in SFT datasets:
 
@@ -179,11 +182,21 @@ For pretraining recipes (`pretrain build`), add an opt-in `quality.repetition` b
 datautil dedup openai.jsonl -o /tmp/unique.jsonl --scope conversation --groups-out /tmp/groups.jsonl
 
 # Two-step review workflow
-datautil dedup openai.jsonl -o /tmp/groups.jsonl --scope conversation --scan-only
-datautil dedup openai.jsonl --apply-groups /tmp/groups.jsonl -o /tmp/unique.jsonl
+datautil dedup openai.jsonl -o /tmp/groups.jsonl --scope conversation --scan
+datautil dedup openai.jsonl --apply /tmp/groups.jsonl -o /tmp/unique.jsonl
 ```
 
-The default `--scope conversation` compares complete conversations. `--scope user` compares only user messages, so the same prompt with different answers can enter one group. Scanning finds normalized exact matches first, then uses MinHash LSH to propose near matches and exact Jaccard similarity to confirm them. LSH can still miss near duplicates. Legacy `dedup scan` / `dedup apply` and `prepare dedup scan` / `apply` remain supported.
+The default `--scope conversation` compares complete conversations. `--scope user` compares only user messages, so the same prompt with different answers can enter one group. `--scope prompt` compares non-assistant prompt text (system/user/tool content), `--scope prompt_no_system` excludes system messages, and `--scope response` compares assistant responses including thinking and tool calls. Running `dedup` once per scope enforces prompt-level and response-level uniqueness separately. Scanning finds normalized exact matches first, then uses MinHash LSH to propose near matches and exact Jaccard similarity to confirm them. LSH can still miss near duplicates.
+
+## Decontaminate against evaluation references
+
+```bash
+datautil decontam train.jsonl -o clean.jsonl --references eval_refs/
+datautil decontam train.jsonl -o clean.jsonl --references eval_refs/MMLU.jsonl eval_refs/HumanEval.jsonl \
+  --window 64 --min-reference-chars 8 --report decontam-report.jsonl
+```
+
+Each reference file is one benchmark; when a directory is given, relative paths without suffixes become benchmark names, and files whose names start with `.` or `_` are ignored (so a manifest or README can live next to the data). JSON, JSONL, Parquet, and plain-text references are supported, and every string value inside a record is indexed. References are fingerprinted by raw, NFKC+casefold normalized, and alphanumeric-only SHA-256, plus overlapping windows of `--window` alphanumeric characters (default 64). Every message content, thinking field, and tool-call argument is checked; a record with any hit is removed. The report records reference file SHA-256 values, hash/window counts, per-benchmark and per-kind hit counts, and up to `--max-matches` match details. Short reference strings below `--min-reference-chars` are skipped. This is surface overlap only; paraphrases and translations are not caught.
 
 ## Label and summarize domains
 
@@ -233,4 +246,4 @@ datautil run path/to/pipeline.yaml
 
 ## Reports and exit codes
 
-Read-only results from `format detect`, `analyze inspect`, `analyze validate`, and `analyze labels` go to standard output. Commands that write files normally send their summaries to standard error. `--report` writes one JSONL summary with the input fingerprint, parameters, counts, issues, and output paths. Exit codes are `0` for success, `1` for a data or operation error, `2` for a CLI argument error, and `3` for an I/O error.
+Read-only results from `convert --formats`, `convert --detect`, and `label --stats` go to standard output. Commands that write files normally send their summaries to standard error. `--report` writes one JSONL summary with the input fingerprint, parameters, counts, issues, and output paths. Exit codes are `0` for success, `1` for a data or operation error, `2` for a CLI argument error, and `3` for an I/O error.

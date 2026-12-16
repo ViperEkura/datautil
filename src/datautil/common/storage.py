@@ -8,16 +8,7 @@ import sys
 import tempfile
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import (
-    Any,
-    ContextManager,
-    Dict,
-    Iterator,
-    List,
-    Optional,
-    Protocol,
-    Tuple,
-)
+from typing import Any, ContextManager, Dict, Iterator, List, Optional, Protocol, Tuple
 
 import pyarrow as pa
 import pyarrow.ipc as ipc
@@ -689,3 +680,17 @@ STORAGE_BACKENDS: Dict[str, StorageBackend] = {
     "jsonl": TextStorageBackend("jsonl"),
     "parquet": ParquetStorageBackend(),
 }
+
+
+def iter_raw(
+    path: str, container: str = "auto", errors: str = "raise"
+) -> Iterator[Tuple[str, Any]]:
+    """Yield raw rows from the selected storage backend."""
+    yield from STORAGE_BACKENDS[storage_for(path, container)].read(path, errors)
+
+
+@contextmanager
+def output_writer(path: str, container: str = "auto") -> Iterator[RowWriter]:
+    """Open a raw row writer on the selected storage backend."""
+    with STORAGE_BACKENDS[storage_for(path, container)].writer(path) as writer:
+        yield writer

@@ -19,7 +19,7 @@ from datautil.common.minhash import MinHashEncoder
 from datautil.conversation.dedup import dedup_scan
 from datautil.conversation.model import Conversation, DatasetRecord, Message
 from datautil.pretrain.dedup import DocumentDedupIndex
-from datautil.pretrain.manifest_pipeline import run
+from datautil.pretrain.staged.run import run
 
 
 class ScalarMinHashEncoder:
@@ -212,7 +212,7 @@ class MinHashTests(DatautilTestCase):
         with redirect_stdout(io.StringIO()):
             actual = execute("current")
             with patch(
-                "datautil.pretrain.manifest_pipeline.MinHashEncoder",
+                "datautil.pretrain.staged.sketch.MinHashEncoder",
                 PreviousStagedEncoder,
             ):
                 expected = execute("reference")

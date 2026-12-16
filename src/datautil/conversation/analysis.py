@@ -4,16 +4,10 @@ from __future__ import annotations
 
 import math
 import re
-import tempfile
 from collections import Counter
-from contextlib import nullcontext
 from typing import Any
 
-from datautil.common.index import DiskIndex
-from datautil.common.io import output_writer
-from datautil.conversation.formats import ADAPTERS
 from datautil.conversation.model import DatasetRecord
-from datautil.conversation.reader import read_records
 
 _THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _ROLES = ("system", "developer", "user", "assistant", "tool")
@@ -112,10 +106,10 @@ def analyze_record(record: DatasetRecord) -> dict[str, Any]:
                     malformed_thinking_messages += 1
             else:
                 blocks = ()
-            if message.thinking is not None and blocks:
+            if message.reasoning_content is not None and blocks:
                 duplicate_sources += 1
-            if message.thinking:
-                thinking_chars += len(message.thinking)
+            if message.reasoning_content:
+                thinking_chars += len(message.reasoning_content)
                 thinking_messages += 1
                 field_messages += 1
             elif blocks:
@@ -180,104 +174,4 @@ def analyze_record(record: DatasetRecord) -> dict[str, Any]:
         "max_tool_chain_length": max_chain,
         "max_parallel_calls": max_parallel_calls,
         "unanswered_tool_calls": unanswered,
-    }
-
-
-def analyze_dataset(
-    input_path: str, output_path: str | None, source_format: str | None
-) -> dict[str, Any]:
-    observed_format = source_format
-    count = thinking_records = thinking_chars = tool_records = tool_calls = (
-        unanswered_calls
-    ) = malformed = 0
-    messages_total = content_chars_total = 0
-    chain_histogram: Counter[int] = Counter()
-    max_chain_histogram: Counter[int] = Counter()
-    source_counts: Counter[str] = Counter()
-    roles: Counter[str] = Counter()
-    message_lengths: Counter[int] = Counter()
-    content_lengths: Counter[int] = Counter()
-    thinking_lengths: Counter[int] = Counter()
-    with (
-        tempfile.TemporaryDirectory(prefix="datautil-analyze-") as directory,
-        DiskIndex(directory) as index,
-        (
-            output_writer(output_path, "jsonl") if output_path else nullcontext(None)
-        ) as writer,
-    ):
-        for record in read_records(input_path, source_format, id_index=index):
-            observed_format = record.source_format
-            row = analyze_record(record)
-            if writer is not None:
-                writer.write(row)
-            count += 1
-            messages_total += row["message_count"]
-            content_chars_total += row["content_chars"]
-            for r_key, r_cnt in row["role_counts"].items():
-                if r_cnt:
-                    roles[r_key] += r_cnt
-            message_lengths[row["message_count"]] += 1
-            content_lengths[row["content_chars"]] += 1
-            thinking_lengths[row["thinking_chars"]] += 1
-            thinking_records += int(row["thinking_observed"])
-            thinking_chars += row["thinking_chars"]
-            tool_records += int(row["tool_call_count"] > 0)
-            tool_calls += row["tool_call_count"]
-            unanswered_calls += row["unanswered_tool_calls"]
-            malformed += row["malformed_thinking_messages"]
-            source_counts[row["thinking_source"]] += 1
-            max_chain_histogram[row["max_tool_chain_length"]] += 1
-            if row["tool_chain_lengths"]:
-                chain_histogram.update(row["tool_chain_lengths"])
-    adapter = ADAPTERS.get(observed_format) if observed_format else None
-    source_labels: Counter[str] = Counter()
-    for role, role_count in roles.items():
-        if role_count:
-            source_labels[adapter.display_label(role) if adapter else role] += (
-                role_count
-            )
-    message_distribution, message_method = _histogram(message_lengths)
-    content_distribution, content_method = _histogram(
-        content_lengths, separate_zero=True
-    )
-    thinking_distribution, thinking_method = _histogram(
-        thinking_lengths, separate_zero=True
-    )
-    chain_distribution, chain_method = _histogram(
-        max_chain_histogram, separate_zero=True
-    )
-    return {
-        "source_format": observed_format,
-        "source_label_heading": adapter.label_heading if adapter else "Message roles",
-        "source_label_counts": dict(source_labels),
-        "record_count": count,
-        "message_count_total": messages_total,
-        "average_messages_per_record": messages_total / count if count else 0,
-        "role_counts": {role: roles[role] for role in _ROLES},
-        "content_chars_total": content_chars_total,
-        "message_count_distribution": message_distribution,
-        "content_chars_distribution": content_distribution,
-        "thinking_chars_distribution": thinking_distribution,
-        "tool_chain_bucket_distribution": chain_distribution,
-        "histogram_binning": {
-            "message_count": message_method,
-            "content_chars": content_method,
-            "thinking_chars": thinking_method,
-            "tool_chain": chain_method,
-            "max_bins": 12,
-            "zero_bucket": "separate",
-        },
-        "thinking_observed_records": thinking_records,
-        "thinking_chars_total": thinking_chars,
-        "thinking_source_counts": dict(source_counts),
-        "malformed_thinking_messages": malformed,
-        "tool_records": tool_records,
-        "tool_call_count": tool_calls,
-        "unanswered_tool_calls": unanswered_calls,
-        "tool_chain_length_distribution": {
-            str(key): value for key, value in sorted(chain_histogram.items())
-        },
-        "max_tool_chain_length_distribution": {
-            str(key): value for key, value in sorted(max_chain_histogram.items())
-        },
     }
