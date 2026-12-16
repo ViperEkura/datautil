@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 from support import DatautilTestCase, write_jsonl
 
 from datautil.cli import main
-from datautil.common.io import iter_raw
+from datautil.common.storage import iter_raw
 from datautil.conversation.analysis import _histogram
 
 
@@ -65,8 +65,10 @@ class AnalysisTests(DatautilTestCase):
         self.assertEqual(
             main(
                 [
-                    "analyze",
+                    "check",
                     str(source),
+                    "--only",
+                    "summary",
                     "--from",
                     "openai-messages",
                     "-o",
@@ -96,19 +98,19 @@ class AnalysisTests(DatautilTestCase):
         )
         self.assertEqual(row["unanswered_tool_calls"], 0)
         summary_row = next(iter_raw(str(summary)))[1]
-        self.assertEqual(summary_row["tool_chain_length_distribution"], {"2": 1})
-        self.assertEqual(summary_row["message_count_distribution"], {"7": 1})
+        self.assertEqual(summary_row["summary"]["tool_chain_length_distribution"], {"2": 1})
+        self.assertEqual(summary_row["summary"]["message_count_distribution"], {"7": 1})
         captured = io.StringIO()
         with redirect_stdout(captured):
-            self.assertEqual(main(["analyze", str(source)]), 0)
+            self.assertEqual(main(["check", str(source), "--only", "summary"]), 0)
         self.assertIn("Message roles (of 7)", captured.getvalue())
         self.assertIn("14.3% (1)", captured.getvalue())
         self.assertIn(
             "thinking     [####################] 100.0% (1)", captured.getvalue()
         )
         with redirect_stdout(captured := io.StringIO()):
-            self.assertEqual(main(["analyze", str(source), "--json"]), 0)
-        self.assertEqual(json.loads(captured.getvalue())["tool_call_count"], 3)
+            self.assertEqual(main(["check", str(source), "--only", "summary", "--json"]), 0)
+        self.assertEqual(json.loads(captured.getvalue())["summary"]["tool_call_count"], 3)
         restored = self.root / "restored.jsonl"
         self.assertEqual(
             main(
@@ -180,7 +182,7 @@ class AnalysisTests(DatautilTestCase):
         )
         self.assertEqual(
             main(
-                ["analyze", str(source), "--from", "openai-messages", "-o", str(detail)]
+                ["check", str(source), "--only", "summary", "--from", "openai-messages", "-o", str(detail)]
             ),
             0,
         )
@@ -196,15 +198,15 @@ class AnalysisTests(DatautilTestCase):
         captured = io.StringIO()
         with redirect_stdout(captured):
             self.assertEqual(
-                main(["analyze", str(source), "--from", "openai-messages"]), 0
+                main(["check", str(source), "--only", "summary", "--from", "openai-messages"]), 0
             )
         self.assertIn("Conversations: 0", captured.getvalue())
         self.assertNotIn("tool use", captured.getvalue())
         with redirect_stdout(captured := io.StringIO()):
             self.assertEqual(
-                main(["analyze", str(source), "--from", "openai-messages", "--json"]), 0
+                main(["check", str(source), "--only", "summary", "--from", "openai-messages", "--json"]), 0
             )
-        self.assertEqual(json.loads(captured.getvalue())["record_count"], 0)
+        self.assertEqual(json.loads(captured.getvalue())["summary"]["record_count"], 0)
 
     def test_analyze_percentages_use_explicit_denominators(self):
         source = self.root / "source.jsonl"
@@ -230,7 +232,7 @@ class AnalysisTests(DatautilTestCase):
         captured = io.StringIO()
         with redirect_stdout(captured):
             self.assertEqual(
-                main(["analyze", str(source), "--from", "openai-messages"]), 0
+                main(["check", str(source), "--only", "summary", "--from", "openai-messages"]), 0
             )
         display = captured.getvalue()
         self.assertIn("Message roles (of 6)", display)
@@ -267,7 +269,17 @@ class AnalysisTests(DatautilTestCase):
                 captured = io.StringIO()
                 with redirect_stdout(captured):
                     self.assertEqual(
-                        main(["analyze", str(source), "--from", format_name]), 0
+                        main(
+                            [
+                                "check",
+                                str(source),
+                                "--only",
+                                "summary",
+                                "--from",
+                                format_name,
+                            ]
+                        ),
+                        0,
                     )
                 display = captured.getvalue()
                 self.assertIn(f"Format: {format_name}", display)
@@ -279,10 +291,20 @@ class AnalysisTests(DatautilTestCase):
                 self.assertNotIn("thinking", display.lower())
                 with redirect_stdout(captured := io.StringIO()):
                     self.assertEqual(
-                        main(["analyze", str(source), "--from", format_name, "--json"]),
+                        main(
+                            [
+                                "check",
+                                str(source),
+                                "--only",
+                                "summary",
+                                "--from",
+                                format_name,
+                                "--json",
+                            ]
+                        ),
                         0,
                     )
                 report = json.loads(captured.getvalue())
-                self.assertEqual(report["source_format"], format_name)
-                self.assertEqual(set(report["source_label_counts"]), set(labels))
-                self.assertEqual(report["role_counts"]["user"], 1)
+                self.assertEqual(report["summary"]["source_format"], format_name)
+                self.assertEqual(set(report["summary"]["source_label_counts"]), set(labels))
+                self.assertEqual(report["summary"]["role_counts"]["user"], 1)

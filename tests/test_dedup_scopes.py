@@ -88,3 +88,33 @@ class PromptResponseScopeTests(DatautilTestCase):
             {tuple(group["record_ids"]) for group in groups}, {("a", "b")}
         )
         self.assertEqual(dedup_scan(records, 1.0, scope="prompt"), [])
+
+    def test_prompt_no_system_ignores_system_persona(self):
+        path = self.root / "records.jsonl"
+        write_jsonl(
+            path,
+            [
+                _record(
+                    "a",
+                    [
+                        {"role": "system", "content": "You are Johnson the roleplayer."},
+                        {"role": "user", "content": "Describe the task."},
+                        {"role": "assistant", "content": "Alpha."},
+                    ],
+                ),
+                _record(
+                    "b",
+                    [
+                        {"role": "system", "content": "You are the Agent policy."},
+                        {"role": "user", "content": "Describe the task."},
+                        {"role": "assistant", "content": "Beta."},
+                    ],
+                ),
+            ],
+        )
+        records = list(read_records(str(path)))
+        self.assertEqual(dedup_scan(records, 1.0, scope="prompt"), [])
+        groups = dedup_scan(records, 1.0, scope="prompt_no_system")
+        self.assertEqual(
+            {tuple(group["record_ids"]) for group in groups}, {("a", "b")}
+        )

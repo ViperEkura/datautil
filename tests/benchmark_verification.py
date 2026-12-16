@@ -19,7 +19,7 @@ from unittest.mock import patch
 import numpy as np
 import pyarrow.parquet as pq
 
-from datautil.pretrain import manifest_pipeline as current
+from datautil.pretrain import staged as current
 
 
 def main():

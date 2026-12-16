@@ -4,7 +4,6 @@ import hashlib
 import json
 import sqlite3
 import tempfile
-import unicodedata
 from collections import OrderedDict, defaultdict
 from importlib.metadata import version
 from pathlib import Path
@@ -12,21 +11,17 @@ from typing import Any, Iterable
 
 from datautil.common.errors import DataError
 from datautil.common.index import DiskIndex
-from datautil.common.io import container_for, iter_raw, output_writer
+from datautil.common.storage import storage_for, iter_raw, output_writer
 from datautil.common.minhash import MinHashEncoder
 from datautil.conversation.formats import ADAPTERS
 from datautil.conversation.model import DatasetRecord
 from datautil.conversation.reader import read_records, replayable_input, source_format
-from datautil.conversation.text import _text
+from datautil.conversation.text import TextScope, normalize_text, record_text
 
 _TOKEN_CACHE_MAX_ITEMS = 16384
 _TOKEN_CACHE_MAX_SHINGLES = 1_500_000
 _EXACT_CACHE_MAX_ITEMS = 100_000
 _EXACT_CACHE_MAX_BYTES = 32 * 1024 * 1024
-
-
-def _normalize(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
 def _shingles(normalized: str, width: int = 5) -> set[str]:
@@ -36,21 +31,127 @@ def _shingles(normalized: str, width: int = 5) -> set[str]:
     return {normalized[index : index + width] for index in range(n - width + 1)}
 
 
+
+def _scope(value: str) -> TextScope:
+    try:
+        return TextScope(value)
+    except ValueError as exc:
+        choices = ", ".join(item.value for item in TextScope)
+        raise DataError("invalid_argument", f"scope must be one of: {choices}") from exc
+
+
+def _exact_scan(
+    records: Iterable[DatasetRecord],
+    scope: TextScope,
+    stats: dict[str, Any] | None,
+    workers: int,
+) -> list[dict[str, Any]]:
+    """Exact SHA-256 deduplication without MinHash or SQLite shingle caches."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    record_ids: list[str] = []
+    first_by_digest: dict[bytes, int] = {}
+    duplicates: list[tuple[int, int]] = []
+    unscannable = 0
+
+    def batch_items() -> Iterable[tuple[str, str | None]]:
+        if workers <= 1:
+            for record in records:
+                yield record.record_id, record_text(record, scope)
+            return
+        batch: list[DatasetRecord] = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for record in records:
+                batch.append(record)
+                if len(batch) >= 2048:
+                    for item, text in zip(
+                        batch, pool.map(lambda value: record_text(value, scope), batch)
+                    ):
+                        yield item.record_id, text
+                    batch = []
+            if batch:
+                for item, text in zip(
+                    batch, pool.map(lambda value: record_text(value, scope), batch)
+                ):
+                    yield item.record_id, text
+
+    for record_id, raw_text in batch_items():
+        index = len(record_ids)
+        record_ids.append(record_id)
+        if raw_text is None:
+            unscannable += 1
+            continue
+        value = normalize_text(raw_text)
+        digest = hashlib.sha256(value.encode("utf-8")).digest()
+        representative = first_by_digest.get(digest)
+        if representative is None:
+            first_by_digest[digest] = index
+        else:
+            duplicates.append((representative, index))
+
+    matches: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    for representative, index in duplicates:
+        matches[representative].append((representative, index))
+    groups: list[dict[str, Any]] = []
+    for representative in sorted(matches):
+        members = [representative] + [index for _, index in matches[representative]]
+        pairs = [
+            {
+                "a": record_ids[representative],
+                "b": record_ids[index],
+                "similarity": 1.0,
+                "match": "exact",
+            }
+            for _, index in matches[representative]
+        ]
+        groups.append(
+            {
+                "group_id": f"g{len(groups) + 1}",
+                "record_ids": [record_ids[index] for index in members],
+                "pairs": pairs,
+            }
+        )
+    if stats is not None:
+        stats.update(
+            {
+                "read_count": len(record_ids),
+                "scope": scope.value,
+                "algorithm": "exact-sha256",
+                "datasketch_version": version("datasketch"),
+                "shingle_size": 0,
+                "num_perm": 0,
+                "lsh_bands": 0,
+                "lsh_rows": 0,
+                "normalization": "NFKC+casefold+whitespace",
+                "unscannable_count": unscannable,
+                "lsh_candidate_count": 0,
+                "exact_pair_count": len(duplicates),
+                "near_pair_count": 0,
+            }
+        )
+    return groups
+
+
 def dedup_scan(
     records: Iterable[DatasetRecord],
     threshold: float = 0.8,
     *,
     scope: str = "conversation",
     stats: dict[str, Any] | None = None,
+    mode: str = "auto",
+    workers: int = 1,
 ) -> list[dict[str, Any]]:
     from datasketch import MinHashLSH
 
     if not 0 < threshold <= 1:
         raise DataError("invalid_argument", "threshold must be between 0 and 1")
-    if scope not in {"conversation", "user", "prompt", "response"}:
-        raise DataError(
-            "invalid_argument", "scope must be conversation, user, prompt, or response"
-        )
+    if mode not in {"auto", "exact", "near"}:
+        raise DataError("invalid_argument", "mode must be auto, exact, or near")
+    if workers < 1:
+        raise DataError("invalid_argument", "workers must be positive")
+    selected_scope = _scope(scope)
+    if mode == "exact" or (mode == "auto" and threshold >= 1.0):
+        return _exact_scan(records, selected_scope, stats, workers)
     unscannable = 0
     lsh = None
     if threshold < 1:
@@ -183,11 +284,11 @@ def dedup_scan(
             for index, record in enumerate(records):
                 record_ids.append(record.record_id)
                 parent.append(index)
-                raw_text = _text(record, scope)
+                raw_text = record_text(record, selected_scope)
                 if raw_text is None:
                     unscannable += 1
                     continue
-                value = _normalize(raw_text)
+                value = normalize_text(raw_text)
                 digest = hashlib.sha256(value.encode("utf-8")).digest()
                 representative: int | None = None
                 if exact_mem is not None:
@@ -318,8 +419,8 @@ def dedup_scan(
         )
         stats.update(
             {
-                "record_count": len(record_ids),
-                "scope": scope,
+                "read_count": len(record_ids),
+                "scope": selected_scope.value,
                 "algorithm": algorithm,
                 "datasketch_version": version("datasketch"),
                 "shingle_size": 5,
@@ -461,7 +562,7 @@ def dedup_apply_file(
             )
             with output_writer(
                 output,
-                container_for(output, "auto", getattr(adapter, "storage_hint", None)),
+                storage_for(output, "auto", getattr(adapter, "storage_hint", None)),
             ) as writer:
                 position = 0
                 for position, record in enumerate(
@@ -491,9 +592,10 @@ def dedup_apply_file(
                 )
             ]
             return {
-                "record_count": total,
+                "read_count": total,
                 "written_count": written,
-                "removed_count": total - written,
+                "dropped_count": total - written,
+                "drop_reasons": {"duplicate": total - written},
                 "decision_count": decision_count,
                 "decisions": decisions,
                 "decisions_truncated": decision_count > len(decisions),
@@ -510,6 +612,8 @@ def dedup_file(
     threshold: float = 0.8,
     scope: str = "conversation",
     groups_output: str | None = None,
+    mode: str = "auto",
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Scan duplicate groups and immediately write deduplicated records in two passes."""
     scan_stats: dict[str, Any] = {}
@@ -525,6 +629,8 @@ def dedup_file(
                 threshold,
                 scope=scope,
                 stats=scan_stats,
+                mode=mode,
+                workers=workers,
             )
         finally:
             index.close()
@@ -545,13 +651,13 @@ def dedup_file(
                 if decision_count <= 1000:
                     decisions.append({"removed": item, "kept": kept})
 
-        total = scan_stats["record_count"]
+        total = scan_stats["read_count"]
         adapter = ADAPTERS[source]
         written = 0
         seen = 0
         with output_writer(
             output,
-            container_for(output, "auto", getattr(adapter, "storage_hint", None)),
+            storage_for(output, "auto", getattr(adapter, "storage_hint", None)),
         ) as writer:
             for seen, record in enumerate(
                 read_records(
@@ -573,7 +679,8 @@ def dedup_file(
         "output": output,
         **scan_stats,
         "written_count": written,
-        "removed_count": total - written,
+        "dropped_count": total - written,
+        "drop_reasons": {"duplicate": total - written},
         "decision_count": decision_count,
         "decisions": decisions,
         "decisions_truncated": decision_count > len(decisions),

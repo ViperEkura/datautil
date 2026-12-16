@@ -1,4 +1,4 @@
-"""Tests for the concise top-level CLI surface and legacy alias compatibility."""
+"""Tests for the canonical top-level CLI surface and workflows."""
 
 import io
 import json
@@ -9,16 +9,16 @@ import yaml
 from support import DatautilTestCase, write_jsonl
 
 from datautil.application.commands import execute
-from datautil.application.parser import _parser
+from datautil.application.parser import build_parser
 from datautil.application.results import CommandSpec
 from datautil.cli import main
-from datautil.common.io import iter_raw
-from datautil.conversation.transform import load_preset_rules, load_rules
+from datautil.common.storage import iter_raw
+from datautil.conversation.cleaning import load_preset_rules, load_rules
 
 
 class ConciseCliTests(DatautilTestCase):
     def test_top_level_help_exposes_only_concise_commands(self):
-        help_text = _parser().format_help()
+        help_text = build_parser().format_help()
         self.assertIn(
             "{check,convert,clean,dedup,decontam,sample,split,label,pretrain,run}",
             help_text,
@@ -153,23 +153,25 @@ class ConciseCliTests(DatautilTestCase):
                 main(["check", str(clean_source), "--only", "unknown"]), 1
             )
 
-    def test_convert_list_formats_and_detect_match_legacy(self):
+    def test_convert_formats_and_detect(self):
         source = self.root / "alpaca.jsonl"
         write_jsonl(source, [{"instruction": "Hi", "input": "", "output": "Hello"}])
 
-        new_list, old_list = io.StringIO(), io.StringIO()
-        with redirect_stdout(new_list):
-            self.assertEqual(main(["convert", "--list-formats"]), 0)
-        with redirect_stdout(old_list):
-            self.assertEqual(main(["format", "list"]), 0)
-        self.assertEqual(new_list.getvalue(), old_list.getvalue())
+        listed = io.StringIO()
+        with redirect_stdout(listed):
+            self.assertEqual(main(["convert", "--formats"]), 0)
+        payload = json.loads(listed.getvalue())
+        self.assertEqual(payload["command"], "convert")
+        self.assertEqual(payload["mode"], "formats")
+        self.assertIn("formats", payload)
 
-        new_detect, old_detect = io.StringIO(), io.StringIO()
-        with redirect_stdout(new_detect):
+        detected = io.StringIO()
+        with redirect_stdout(detected):
             self.assertEqual(main(["convert", str(source), "--detect"]), 0)
-        with redirect_stdout(old_detect):
-            self.assertEqual(main(["format", "detect", str(source)]), 0)
-        self.assertEqual(new_detect.getvalue(), old_detect.getvalue())
+        payload = json.loads(detected.getvalue())
+        self.assertEqual(payload["command"], "convert")
+        self.assertEqual(payload["mode"], "detect")
+        self.assertEqual(payload["selected"], "alpaca")
 
         # Missing -o without --detect exits 2
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
@@ -290,7 +292,7 @@ class ConciseCliTests(DatautilTestCase):
             next(iter_raw(str(groups_saved)))[1]["record_ids"], ["a", "b"]
         )
 
-        # Two-step via --scan-only and --apply-groups
+        # Two-step via --scan and --apply
         with redirect_stderr(io.StringIO()):
             self.assertEqual(
                 main(
@@ -301,7 +303,7 @@ class ConciseCliTests(DatautilTestCase):
                         str(groups_scan),
                         "--scope",
                         "user",
-                        "--scan-only",
+                        "--scan",
                     ]
                 ),
                 0,
@@ -313,7 +315,7 @@ class ConciseCliTests(DatautilTestCase):
                         str(source),
                         "-o",
                         str(out_two),
-                        "--apply-groups",
+                        "--apply",
                         str(groups_scan),
                     ]
                 ),
@@ -329,8 +331,8 @@ class ConciseCliTests(DatautilTestCase):
                     str(source),
                     "-o",
                     str(out_two),
-                    "--scan-only",
-                    "--apply-groups",
+                    "--scan",
+                    "--apply",
                     str(groups_scan),
                 ]
             )
@@ -346,12 +348,13 @@ class ConciseCliTests(DatautilTestCase):
                 {"record_id": "3", "domain": "code"},
             ],
         )
-        new_out, old_out = io.StringIO(), io.StringIO()
-        with redirect_stdout(new_out):
+        output = io.StringIO()
+        with redirect_stdout(output):
             self.assertEqual(main(["label", str(labels), "--stats"]), 0)
-        with redirect_stdout(old_out):
-            self.assertEqual(main(["analyze", "labels", str(labels)]), 0)
-        self.assertEqual(new_out.getvalue(), old_out.getvalue())
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["command"], "label")
+        self.assertEqual(payload["mode"], "stats")
+        self.assertEqual(payload["count"], 3)
 
         # Missing -o or --sample/--all in classify mode exits 2
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
@@ -438,7 +441,7 @@ class ConciseCliTests(DatautilTestCase):
             ),
             encoding="utf-8",
         )
-        parsed = _parser().parse_args(["run", str(pipeline)])
+        parsed = build_parser().parse_args(["run", str(pipeline)])
         result = execute(CommandSpec(parsed.command, vars(parsed)))
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(result.reports["audit"], str(self.root / "flagged.jsonl"))

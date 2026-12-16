@@ -18,7 +18,7 @@ class Message:
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str | None = None
     name: str | None = None
-    thinking: str | None = None
+    reasoning_content: str | None = None
 
 
 @dataclass(frozen=True)

@@ -6,7 +6,7 @@ from support import DatautilTestCase, write_jsonl
 
 from datautil.cli import main
 from datautil.common.errors import DataError
-from datautil.common.io import iter_raw
+from datautil.common.storage import iter_raw
 
 
 def _record(rid, user, assistant="A useful answer."):
@@ -85,7 +85,7 @@ class ContaminationTests(DatautilTestCase):
         self.assertEqual([item["id"] for item in kept], ["clean"])
         summary = next(iter_raw(str(report)))[1]
         self.assertEqual(
-            (summary["read_count"], summary["written_count"], summary["removed_count"]),
+            (summary["read_count"], summary["written_count"], summary["dropped_count"]),
             (5, 1, 4),
         )
         self.assertEqual(summary["benchmark_hits"]["MMLU"], 3)
@@ -141,11 +141,11 @@ class ContaminationTests(DatautilTestCase):
         output = self.root / "clean.jsonl"
         write_jsonl(source, [_record("a", "hello world " * 5)])
         with self.assertRaises(DataError):
-            from datautil.conversation.contamination import build_reference_index
+            from datautil.conversation.decontamination import build_reference_index
 
             build_reference_index([str(self.root / "missing.jsonl")])
         with self.assertRaises(DataError):
-            from datautil.conversation.contamination import build_reference_index
+            from datautil.conversation.decontamination import build_reference_index
 
             build_reference_index([str(self.refs)], window_chars=4)
         self.assertEqual(

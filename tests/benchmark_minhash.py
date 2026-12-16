@@ -23,7 +23,7 @@ from test_minhash import (
 
 from datautil.common.minhash import MinHashEncoder
 from datautil.conversation.dedup import dedup_scan
-from datautil.pretrain.manifest_pipeline import signature_for
+from datautil.pretrain.staged.sketch import signature_for
 
 
 def measure(name, previous, current, rounds):

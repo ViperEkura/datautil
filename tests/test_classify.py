@@ -12,7 +12,7 @@ from unittest.mock import patch
 from support import DatautilTestCase, write_jsonl
 
 from datautil.cli import main
-from datautil.common.io import iter_raw
+from datautil.common.storage import iter_raw
 from datautil.conversation.classification import load_labels
 
 
@@ -88,8 +88,7 @@ class ClassifyTests(DatautilTestCase):
             patch.dict("os.environ", {"DATAUTIL_API_KEY": "test"}),
         ):
             args = [
-                "analyze",
-                "classify",
+                "label",
                 str(source),
                 "-o",
                 str(labels),
@@ -106,7 +105,7 @@ class ClassifyTests(DatautilTestCase):
             self.assertEqual(requests[0][1]["model"], "mock")
             self.assertEqual(requests[0][1]["temperature"], 0)
             self.assertEqual(requests[0][2], "Bearer test")
-            self.assertEqual(main(["analyze", "labels", str(labels)]), 0)
+            self.assertEqual(main(["label", str(labels), "--stats"]), 0)
             self.assertEqual(len(requests), 1)
 
         with (
@@ -116,7 +115,7 @@ class ClassifyTests(DatautilTestCase):
             self.assertEqual(
                 main(
                     [
-                        "classify",
+                        "label",
                         str(source),
                         "-o",
                         str(labels),
@@ -164,7 +163,7 @@ class ClassifyTests(DatautilTestCase):
             self.assertEqual(
                 main(
                     [
-                        "classify",
+                        "label",
                         str(source),
                         "-o",
                         str(labels),
@@ -184,11 +183,11 @@ class ClassifyTests(DatautilTestCase):
             self.assertEqual(row["usage_topic"], "advice")
             self.assertIn("labels_sha256", row)
             self.assertNotIn("domain", row)
-            self.assertEqual(main(["stats", str(labels)]), 0)
+            self.assertEqual(main(["label", str(labels), "--stats"]), 0)
             self.assertEqual(
                 main(
                     [
-                        "classify",
+                        "label",
                         str(source),
                         "-o",
                         str(labels),
@@ -196,9 +195,9 @@ class ClassifyTests(DatautilTestCase):
                         "1",
                         "--model",
                         "mock",
-                        "--scheme",
+                        "--type",
                         "usage",
-                        "--taxonomy",
+                        "--labels",
                         str(example),
                         "--base-url",
                         base_url,
@@ -235,7 +234,7 @@ class ClassifyTests(DatautilTestCase):
             self.assertEqual(
                 main(
                     [
-                        "classify",
+                        "label",
                         str(source),
                         "-o",
                         str(output),
@@ -260,11 +259,15 @@ class ClassifyTests(DatautilTestCase):
     def test_stats_requires_explicit_field_when_ambiguous_or_empty(self):
         path = self.root / "labels.jsonl"
         write_jsonl(path, [{"domain": "code", "usage_topic": "technical"}])
-        self.assertEqual(main(["stats", str(path)]), 1)
-        self.assertEqual(main(["stats", str(path), "--by", "domain"]), 0)
+        self.assertEqual(main(["label", str(path), "--stats"]), 1)
+        self.assertEqual(
+            main(["label", str(path), "--stats", "--by", "domain"]), 0
+        )
         path.write_text("", encoding="utf-8")
-        self.assertEqual(main(["stats", str(path)]), 1)
-        self.assertEqual(main(["stats", str(path), "--by", "domain"]), 0)
+        self.assertEqual(main(["label", str(path), "--stats"]), 1)
+        self.assertEqual(
+            main(["label", str(path), "--stats", "--by", "domain"]), 0
+        )
 
     def test_classify_workers_retries_and_resume(self):
         source = self.root / "source.jsonl"
@@ -347,8 +350,7 @@ class ClassifyTests(DatautilTestCase):
                 self.assertEqual(
                     main(
                         [
-                            "analyze",
-                            "classify",
+                            "label",
                             str(source),
                             "-o",
                             str(out_parallel),
@@ -370,8 +372,7 @@ class ClassifyTests(DatautilTestCase):
                 self.assertEqual(
                     main(
                         [
-                            "analyze",
-                            "classify",
+                            "label",
                             str(source),
                             "-o",
                             str(out_parallel),
@@ -389,8 +390,7 @@ class ClassifyTests(DatautilTestCase):
                 self.assertEqual(
                     main(
                         [
-                            "analyze",
-                            "classify",
+                            "label",
                             str(source),
                             "-o",
                             str(out_serial),

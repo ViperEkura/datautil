@@ -10,7 +10,7 @@ import yaml
 from support import DatautilTestCase, write_jsonl
 
 from datautil.cli import main
-from datautil.common.io import iter_raw
+from datautil.common.storage import iter_raw
 from datautil.pretrain.dedup import DocumentDedupIndex
 from datautil.pretrain.model import DocumentRecord
 from datautil.pretrain.quality import document_quality_issues
@@ -40,8 +40,8 @@ class PretrainTests(DatautilTestCase):
             self.assertEqual(
                 main(
                     [
-                        "prepare",
-                        "pretrain-index",
+                        "pretrain",
+                        "index",
                         "--profile",
                         "astrai-100b",
                         "--manifest",
@@ -91,8 +91,8 @@ class PretrainTests(DatautilTestCase):
         )
         output = self.root / "compact-index"
         command = [
-            "prepare",
-            "pretrain-index",
+            "pretrain",
+            "index",
             "--profile",
             "astrai-100b",
             "--shards",
@@ -201,7 +201,7 @@ class PretrainTests(DatautilTestCase):
     def test_map_parquet_mix_dedup_and_repeat(self):
         config = self._recipe()
         with redirect_stderr(io.StringIO()):
-            self.assertEqual(main(["prepare", "build", str(config)]), 0)
+            self.assertEqual(main(["pretrain", "build", str(config)]), 0)
         output = self.root / "mixed.jsonl"
         first = output.read_bytes()
         rows = [row for _, row in iter_raw(str(output))]
@@ -227,13 +227,13 @@ class PretrainTests(DatautilTestCase):
             )
         )
         with redirect_stderr(io.StringIO()):
-            self.assertEqual(main(["pretrain", "run", str(config)]), 0)
+            self.assertEqual(main(["pretrain", "build", str(config)]), 0)
         self.assertEqual(output.read_bytes(), first)
 
     def test_parquet_output_round_trip(self):
         config = self._recipe(output="mixed.parquet")
         with redirect_stderr(io.StringIO()):
-            self.assertEqual(main(["pretrain", "run", str(config)]), 0)
+            self.assertEqual(main(["pretrain", "build", str(config)]), 0)
         records = list(
             iter_documents(
                 str(self.root / "mixed.parquet"), "mixed", {"id": "id", "text": "text"}
@@ -255,7 +255,7 @@ class PretrainTests(DatautilTestCase):
             ]
         )
         with redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(main(["pretrain", "run", str(config)]), 1)
+            self.assertEqual(main(["pretrain", "build", str(config)]), 1)
         self.assertIn("invalid_document", errors.getvalue())
         self.assertFalse((self.root / "mixed.jsonl").exists())
 
@@ -263,7 +263,7 @@ class PretrainTests(DatautilTestCase):
         (self.root / "broken.parquet").write_bytes(b"not a parquet file")
         config = self._recipe(sources=[{"name": "broken", "input": "broken.parquet"}])
         with redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(main(["pretrain", "run", str(config)]), 1)
+            self.assertEqual(main(["pretrain", "build", str(config)]), 1)
         self.assertIn("invalid_parquet", errors.getvalue())
         self.assertNotIn("Traceback", errors.getvalue())
         self.assertFalse((self.root / "mixed.jsonl").exists())
@@ -271,7 +271,7 @@ class PretrainTests(DatautilTestCase):
     def test_quality_presets_require_explicit_english_and_report_measures(self):
         config = self._recipe(quality={"presets": ["gopher", "c4"]})
         with redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(main(["pretrain", "run", str(config)]), 1)
+            self.assertEqual(main(["pretrain", "build", str(config)]), 1)
         self.assertIn("quality.language", errors.getvalue())
         record = DocumentRecord("a", "Short text.", "row 1")
         issues = document_quality_issues(
@@ -283,7 +283,7 @@ class PretrainTests(DatautilTestCase):
     def test_mix_redistributes_exhausted_source_and_reports_shortfall(self):
         config = self._recipe(mix={"count": 100, "seed": 42})
         with redirect_stderr(io.StringIO()):
-            self.assertEqual(main(["pretrain", "run", str(config)]), 0)
+            self.assertEqual(main(["pretrain", "build", str(config)]), 0)
         report = next(iter_raw(str(self.root / "report.jsonl")))[1]
         self.assertEqual(report["requested_count"], 100)
         self.assertEqual(
@@ -324,7 +324,7 @@ class PretrainTests(DatautilTestCase):
             encoding="utf-8",
         )
         with redirect_stderr(io.StringIO()) as errors:
-            self.assertEqual(main(["pretrain", "run", str(config)]), 1)
+            self.assertEqual(main(["pretrain", "build", str(config)]), 1)
         self.assertIn("duplicate_record_id", errors.getvalue())
         self.assertFalse((self.root / "out.jsonl").exists())
 
@@ -361,7 +361,7 @@ class PretrainTests(DatautilTestCase):
             encoding="utf-8",
         )
         with redirect_stderr(io.StringIO()):
-            self.assertEqual(main(["pretrain", "run", str(config)]), 0)
+            self.assertEqual(main(["pretrain", "build", str(config)]), 0)
         rows = [row for _, row in iter_raw(str(self.root / "quality-output.jsonl"))]
         self.assertEqual({row["id"] for row in rows}, {"first", "last"})
         self.assertIn(tail, next(row["text"] for row in rows if row["id"] == "last"))

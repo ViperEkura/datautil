@@ -18,19 +18,16 @@ from typing import Any, Iterator, Sequence
 
 from datautil.common.errors import DataError
 from datautil.common.hashing import file_sha256
-from datautil.common.io import container_for, output_writer
+from datautil.common.storage import storage_for, output_writer
 from datautil.conversation.formats import ADAPTERS
 from datautil.conversation.model import DatasetRecord
 from datautil.conversation.reader import read_records, replayable_input, source_format
+from datautil.conversation.text import normalize_text
 
 REFERENCE_SUFFIXES = frozenset({".json", ".jsonl", ".ndjson", ".parquet", ".txt"})
 _HASH_BASE = 0x9E3779B185EBCA87
 _MASK = (1 << 64) - 1
 _EXCERPT_CHARS = 160
-
-
-def _normalize(text: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
 def _alnum(text: str) -> str:
@@ -183,7 +180,7 @@ class ReferenceIndex:
         text = text.strip()
         if len(text) < self.min_chars:
             return
-        for value in (text, _normalize(text), _alnum(text)):
+        for value in (text, normalize_text(text), _alnum(text)):
             self.hashes.setdefault(_sha256(value), benchmark)
         alnum = _alnum(text)
         if len(alnum) >= self.window_chars:
@@ -198,7 +195,7 @@ class ReferenceIndex:
         benchmark = self.hashes.get(raw)
         if benchmark is not None:
             return benchmark, "exact"
-        normalized = _normalize(text)
+        normalized = normalize_text(text)
         benchmark = self.hashes.get(_sha256(normalized))
         if benchmark is not None:
             return benchmark, "normalized"
@@ -261,8 +258,8 @@ def _segments(record: DatasetRecord) -> Iterator[tuple[int, str, str, str]]:
     for index, message in enumerate(record.conversation.messages):
         if message.content:
             yield index, message.role, "content", message.content
-        if message.thinking:
-            yield index, message.role, "thinking", message.thinking
+        if message.reasoning_content:
+            yield index, message.role, "thinking", message.reasoning_content
         for call_index, call in enumerate(message.tool_calls):
             arguments = call.arguments
             if not arguments:
@@ -331,7 +328,7 @@ def decontaminate_file(
     with replayable_input(input_path) as replay:
         resolved = source_format(replay, source)
         adapter = ADAPTERS[resolved]
-        container = container_for(
+        container = storage_for(
             output_path, "auto", getattr(adapter, "storage_hint", None)
         )
         with output_writer(output_path, container) as writer:
@@ -365,7 +362,8 @@ def decontaminate_file(
         },
         "read_count": read_count,
         "written_count": written_count,
-        "removed_count": removed_count,
+        "dropped_count": removed_count,
+        "drop_reasons": {"contamination": removed_count},
         "benchmark_hits": benchmark_hits,
         "kind_counts": kind_counts,
         "match_count": match_count,

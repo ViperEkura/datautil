@@ -10,7 +10,7 @@ from typing import Any
 
 from datautil.common.errors import DataError, Issue
 from datautil.common.index import DiskIndex
-from datautil.common.io import container_for, iter_raw, output_writer
+from datautil.common.storage import storage_for, iter_raw, output_writer
 from datautil.conversation.analysis import _ROLES, _histogram, analyze_record
 from datautil.conversation.formats import ADAPTERS, detect_record, validate_record
 from datautil.conversation.model import DatasetRecord
@@ -87,7 +87,7 @@ def check_dataset(
     want_summary = "summary" in sections
     want_repetition = "repetition" in sections
 
-    container = container_for(
+    container = storage_for(
         input_path,
         "auto",
         getattr(ADAPTERS[source], "storage_hint", None) if source else None,

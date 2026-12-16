@@ -10,30 +10,11 @@ from typing import Any, Callable
 import yaml
 
 from datautil.application.commands import execute
-from datautil.application.parser import _parser
+from datautil.application.operations import PIPELINE_OPERATIONS, Operation
+from datautil.application.parser import build_parser
 from datautil.application.results import CommandResult, CommandSpec
-from datautil.application.routing import COMMAND_PATHS, resolve_operation
 from datautil.common.errors import DataError
 
-_ALLOWED_PIPELINE_OPERATIONS = frozenset(
-    {
-        "check",
-        "validate",
-        "convert",
-        "clean",
-        "analyze",
-        "repetition",
-        "dedup",
-        "dedup scan",
-        "dedup apply",
-        "decontam",
-        "label",
-        "classify",
-        "stats",
-        "sample",
-        "split",
-    }
-)
 _PATH_KEYS = frozenset(
     {
         "input",
@@ -42,10 +23,9 @@ _PATH_KEYS = frozenset(
         "test",
         "groups",
         "groups_out",
-        "apply_groups",
+        "apply",
         "report",
         "labels",
-        "taxonomy",
         "rules",
         "references",
     }
@@ -73,7 +53,7 @@ def _resolve_path(base: Path, raw: str) -> str:
 
 
 class PipelineRunner:
-    """Validate and execute a reproducible sequence of CLI operations from YAML.
+    """Validate and execute a reproducible sequence of canonical CLI operations.
 
     All steps, dataset references, and command arguments are statically
     validated before step 1 begins so configuration errors fail immediately.
@@ -91,7 +71,7 @@ class PipelineRunner:
         ):
             raise DataError("invalid_pipeline", "Pipeline needs a steps list")
 
-        parser = _parser()
+        parser = build_parser()
         base = Path(config_path).resolve().parent
         used: set[str] = set()
         known_datasets: dict[str, str] = {}
@@ -110,16 +90,16 @@ class PipelineRunner:
             used.add(identifier)
             command = step["command"]
             try:
-                operation = resolve_operation(command)
-            except DataError as exc:
+                operation = Operation(command)
+            except ValueError as exc:
                 raise DataError(
                     "invalid_pipeline", f"Unsupported pipeline command {command}"
                 ) from exc
-            if operation not in _ALLOWED_PIPELINE_OPERATIONS:
+            if operation not in PIPELINE_OPERATIONS:
                 raise DataError(
                     "invalid_pipeline", f"Unsupported pipeline command {command}"
                 )
-            args = COMMAND_PATHS[operation].split()
+            args = [operation.value]
             for key, value in step.items():
                 if key in {"id", "command"}:
                     continue
@@ -151,11 +131,13 @@ class PipelineRunner:
                     and not Path(value).is_absolute()
                 ):
                     value = str(base / value)
+                if key in {"id", "command"}:
+                    continue
                 flag = "--" + key.replace("_", "-")
                 if key == "input":
                     args.append(str(value))
                 elif (
-                    key == "rules" and operation == "clean" and isinstance(value, list)
+                    key == "rules" and operation is Operation.CLEAN and isinstance(value, list)
                 ):
                     args.extend(
                         ["--rules-json", json.dumps({"version": 1, "rules": value})]
@@ -174,12 +156,15 @@ class PipelineRunner:
                 with redirect_stderr(error_stream):
                     parsed = parser.parse_args(args)
             except SystemExit as exc:
-                detail = error_stream.getvalue().strip() or f"Invalid arguments for step {identifier}"
+                detail = (
+                    error_stream.getvalue().strip()
+                    or f"Invalid arguments for step {identifier}"
+                )
                 raise DataError("invalid_pipeline", detail) from exc
 
             step_datasets: dict[str, str] = {}
             step_reports: dict[str, str] = {}
-            if operation in {"analyze", "repetition", "check"} and "output" in step:
+            if operation is Operation.CHECK and "output" in step:
                 step_reports[identifier] = _resolve_path(base, step["output"])
             elif "output" in step:
                 step_datasets[identifier] = _resolve_path(base, step["output"])
@@ -197,7 +182,7 @@ class PipelineRunner:
             planned.append(
                 PlannedStep(
                     identifier=identifier,
-                    operation=operation,
+                    operation=operation.value,
                     spec=CommandSpec(parsed.command, vars(parsed)),
                     datasets=step_datasets,
                     reports=step_reports,

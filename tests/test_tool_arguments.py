@@ -3,7 +3,7 @@
 from support import DatautilTestCase, write_jsonl
 
 from datautil.cli import main
-from datautil.common.io import iter_raw
+from datautil.common.storage import iter_raw
 from datautil.conversation.dedup import dedup_scan
 from datautil.conversation.reader import read_records
 

@@ -89,7 +89,8 @@ def convert(
     report: Dict[str, Any] = {
         "read_count": 0,
         "written_count": 0,
-        "skipped_count": 0,
+        "dropped_count": 0,
+        "drop_reasons": {},
         "issues": [],
         "input_storage": input_storage,
         "output_storage": output_storage,
@@ -116,7 +117,10 @@ def convert(
                     append(record)
                 report["written_count"] += 1
             except DataError as exc:
-                report["skipped_count"] += 1
+                report["dropped_count"] += 1
+                report["drop_reasons"]["error"] = (
+                    report["drop_reasons"].get("error", 0) + 1
+                )
                 if len(report["issues"]) < 1000:
                     report["issues"].append(
                         Issue(exc.code, str(exc), exc.location or location).as_dict()
@@ -131,5 +135,5 @@ def convert(
     else:
         with writer.open(output) as append:
             process(append)
-    report["issues_truncated"] = report["skipped_count"] > len(report["issues"])
+    report["issues_truncated"] = report["dropped_count"] > len(report["issues"])
     return report
