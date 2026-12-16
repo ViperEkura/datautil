@@ -4,17 +4,19 @@ This document describes the current architecture and planned extensions. Status 
 
 ## CLI command system
 
-The CLI exposes nine concise top-level commands focused on common single-file
-workflows, with pretraining workflows isolated under `pretrain`. Previous
-four-group spellings (`format`, `analyze`, `prepare`, `pipeline`) and older
-flat aliases remain supported through `application/routing.py`:
+The CLI exposes ten top-level commands focused on common single-file
+workflows, with pretraining workflows isolated under `pretrain`. Each
+top-level command maps to exactly one canonical operation; legacy grouped
+and flat aliases (`format`, `analyze`, `prepare`, `pipeline`, `formats`,
+`analyze`, `validate`, `stats`, `classify`, etc.) are not accepted:
 
 ```text
 datautil
 ├── check INPUT [--only validate,summary,repetition] [--sample N] [--json] [-o FLAGGED.jsonl]
-├── convert [INPUT] [-o OUTPUT] [--from FORMAT] [--to FORMAT] [--detect] [--list-formats]
+├── convert [INPUT] [-o OUTPUT] [--from FORMAT] [--to FORMAT] [--detect] [--formats]
 ├── clean INPUT -o OUTPUT (--rules RULES.yaml | --preset sft-anti-repetition)
-├── dedup INPUT -o OUTPUT [--scan-only | --apply-groups GROUPS] [--groups-out GROUPS]
+├── dedup INPUT -o OUTPUT [--threshold 0.8] [--mode auto|exact|near] [--scope ...] [--scan | --apply GROUPS]
+├── decontam INPUT -o OUTPUT --references PATH [PATH ...]
 ├── sample INPUT -o OUTPUT --count N
 ├── split INPUT --train TRAIN --test TEST
 ├── label INPUT (--sample N | --all) -o LABELS.jsonl | --stats
@@ -30,16 +32,15 @@ accepts every storage/record combination and also raw records when both
 `--from` and `--to` are omitted. Existing conversation analysis and preparation
 operations reuse these backends; `pretrain build` composes document field
 mappings with them. Standalone document inspection, validation, and reviewable
-document/paragraph dedup remain planned, as do `analyze score` and
-`pipeline validate`. `decontam` provides initial conversation-level benchmark
-decontamination. Help registers only implemented primary actions.
+document/paragraph dedup remain planned. Help registers only implemented
+primary actions.
 
 ### Storage and record composition
 
 `common/storage.py` owns the `StorageBackend` and `RowWriter` protocols.
 Text and Parquet backends read and write raw rows with source locations.
 They have no dependency on a conversation or document model. The old
-`common/io.py` helpers delegate to this registry. `common/textio.py`
+`common/textio.py`
 contains the streaming JSON codec.
 
 `application/datasets.py` composes a backend with a record adapter and
@@ -116,37 +117,27 @@ them implicitly. Dry runs check the selected backend as well as the codec.
 Profiles describe logical records. New profiles omit `container`; legacy
 profiles may retain a storage hint for compatibility. Explicit
 `--input-storage` / `--output-storage` options and `.parquet` extensions
-take precedence over those hints. `--input-container` / `--output-container`
-remain aliases. Corpus recipes use `sources[].storage` and
+take precedence over those hints. Corpus recipes use `sources[].storage` and
 `output_storage`; the former `sources[].format` key is a storage alias.
 
-### Routing and compatibility
+### Command operations and compatibility
 
-`application/routing.py` maps user-facing command paths to stable
-application operation names. `application/parser.py` defines each
-operation's options once, then attaches the template under its group.
-Parsing returns the existing operation name to `CommandSpec`, so CLI
-and pipeline execution share the same handlers and report schemas.
-For example, both `analyze summary` and the flat `analyze INPUT`
-produce the existing `command: analyze` report. No route-specific
-fields are added to report parameters.
+`application/operations.py` defines the canonical `Operation` enum (one value
+per top-level command); `application/parser.py` builds each command from shared
+option helpers. Parsing produces a canonical operation name and
+mode/action/sections for `CommandSpec`, so CLI and pipeline execution share
+one handler registry and one report schema. There is no alias/routing layer:
+old grouped and flat command names, old flags (`--scan-only`, `--apply-groups`,
+`--list-formats`, `--scheme`, `--taxonomy`), and legacy report keys are not
+accepted.
 
-Flat aliases are translated before argument parsing. `clean` maps
-to `prepare clean`, `stats` to `analyze labels`, `pretrain run`
-to `prepare build`, and `run` to `pipeline run`. The removed
-`transform` spelling is not restored. `analyze --help` shows the
-group; `analyze summary --help` shows the operation. A bare filename
-matching an analyze subcommand can be passed as a path such as
-`./labels` when using the legacy flat syntax.
-
-Pipeline YAML accepts grouped command strings such as
-`command: prepare clean` alongside previous spellings such as
-`command: clean`. Both resolve through the same routing table.
-The existing step allowlist remains in force, so nested pipeline runs
-and corpus builds are not accepted as generic pipeline steps.
-Inline cleaning rules and dataset references retain their behavior;
-summary output remains a report artifact instead of a dataset.
-`prepare build` uses its own recipe workflow.
+Pipeline YAML accepts canonical command names only. The step allowlist is
+derived from `PIPELINE_OPERATIONS`, so nested pipeline runs and corpus builds
+are not accepted as generic pipeline steps. Inline cleaning rules and dataset
+references retain their behavior; summary output remains a report artifact
+instead of a dataset. `pretrain` uses its own recipe workflow and is not a
+pipeline operation. `dedup` separates `action` (`run`, `scan`, `apply`) from
+algorithm `mode` (`auto`, `exact`, `near`).
 
 ### Command contracts and future format support
 
@@ -182,15 +173,21 @@ those domains into `common`:
 ```text
 src/datautil/
   cli.py, __main__.py       command-line presentation
-  application/              parser, routing, composed dataset I/O, conversion,
-                            CommandSpec/CommandResult, dispatch, pipeline
-  conversation/             conversation model, format profiles, validation,
-                            analysis, transformation, dedup, classification, sampling
+  application/              operations/options, parser, commands/ registry,
+                            reports, composed dataset I/O, conversion, pipeline
+  conversation/             conversation model, text/scope API, format profiles,
+                            analysis, cleaning, dedup, decontamination,
+                            classification, sampling, repetition
   pretrain/                 independent document model and field mappings,
-                            quality, dedup, recipe validation, corpus runner
+                            index/features, staged/ resumable dedup pipeline,
+                            quality, recipe validation, corpus runner
   common/                   DataError/Issue, shared storage backends and text
-                            codec, atomic output, disk index
+                            codec, atomic output, disk index, metrics
 ```
+
+`Message.reasoning_content` is the canonical thinking field. `conversation/text.py`
+owns the public `TextScope`, `record_text`, `normalize_text`, and
+`arguments_text` API; duplicate normalization helpers were removed.
 
 `Conversation` and `DocumentRecord` are separate models with no shared record
 base class. The format registry is scoped to one command execution. YAML profiles
@@ -204,7 +201,7 @@ CLI arguments and pipeline steps become `CommandSpec(name, options)`; the
 application dispatcher returns `CommandResult(exit_code, summary, datasets,
 reports)`. The CLI renders messages and exit codes. The pipeline resolves
 relative paths and `@step_id` references before calling the dispatcher, and
-stops on the first nonzero status. `prepare build` remains independent of the
+stops on the first nonzero status. `pretrain build` remains independent of the
 generic YAML pipeline.
 
 The stable Python exports are `Conversation`, `DatasetRecord`, `Message`,
@@ -227,7 +224,7 @@ The first interchange format is UTF-8 document JSONL, one complete document per 
 {"id":"source-0001","text":"First paragraph.\n\nSecond paragraph.","metadata":{"source":"web","url":"https://example.org/page"}}
 ```
 
-Preserve embedded newlines in `text`; a physical JSONL line is one document, not one paragraph. `prepare build` reads generic JSON, JSONL, and Parquet rows and maps their fields with YAML, including C4-style exports. PyArrow is a default dependency. Plain `.txt` and compressed shards remain planned. The generic `format convert` command now supports standalone document and storage conversion. Token IDs, tokenizer version, sequence packing, and training splits belong to a separate training export, since they depend on a particular model recipe. Do not put perplexity or dedup decisions into the source document body; write keyed score and decision artifacts.
+Preserve embedded newlines in `text`; a physical JSONL line is one document, not one paragraph. `pretrain build` reads generic JSON, JSONL, and Parquet rows and maps their fields with YAML, including C4-style exports. PyArrow is a default dependency. Plain `.txt` and compressed shards remain planned. The generic `convert` command now supports standalone document and storage conversion. Token IDs, tokenizer version, sequence packing, and training splits belong to a separate training export, since they depend on a particular model recipe. Do not put perplexity or dedup decisions into the source document body; write keyed score and decision artifacts.
 
 The implementation round-trips document text and metadata through the shared JSON, JSONL, and Parquet backends, derives IDs when absent, streams input batches, and stores corpus state in temporary SQLite files. Tests cover mixed JSONL/Parquet sources, metadata mapping, duplicate removal, and deterministic output. Remaining acceptance work includes broader malformed-row coverage, explicit cross-kind conversion diagnostics, and large-corpus disk and memory benchmarks.
 
@@ -354,7 +351,7 @@ a performance direction, not a stable full-corpus speedup.
 
 The first `gopher` and `c4` presets in `pretrain/quality.py` are explicitly opt-in English subsets, not exact reproductions of the original pipelines. They report rejection checks with measured values and thresholds; `quality.language: en` is required. Generic character limits work without a language preset. Full rule coverage, per-threshold overrides, versioned preset semantics, per-rule pass counts, and a labeled-sample benchmark remain planned. English-specific heuristics must not be silently applied to non-English or code corpora. See the [Gopher paper](https://arxiv.org/abs/2112.11446) and [T5/C4 paper](https://www.jmlr.org/papers/v21/20-074.html).
 
-`prepare build` performs document-level exact and near deduplication, then removes repeated paragraphs split at blank lines. Its MinHash band buckets and candidate shingle sets live in temporary SQLite files; each LSH candidate still receives exact Jaccard verification. Candidate overflow fails explicitly. The optional decisions artifact records kept IDs, similarity, and paragraph index, and the operation applies these decisions immediately. A separate scan/review/apply workflow, character-span annotations, benchmarked peak memory and temporary disk use, and comparison with conversation dedup remain planned. Source order sets duplicate precedence; the subsequent document-count mix is computed from surviving documents.
+`pretrain build` performs document-level exact and near deduplication, then removes repeated paragraphs split at blank lines. Its MinHash band buckets and candidate shingle sets live in temporary SQLite files; each LSH candidate still receives exact Jaccard verification. Candidate overflow fails explicitly. The optional decisions artifact records kept IDs, similarity, and paragraph index, and the operation applies these decisions immediately. A separate scan/review/apply workflow, character-span annotations, benchmarked peak memory and temporary disk use, and comparison with conversation dedup remain planned. Source order sets duplicate precedence; the subsequent document-count mix is computed from surviving documents.
 
 ## Local scoring and benchmark protection
 
@@ -368,10 +365,10 @@ Benchmark decontamination should precede evaluation-driven recipe selection. Bui
 
 | Layer | CLI | Responsibility | Status |
 |---|---|---|---|
-| Detection | `datautil format detect INPUT` | Identify likely container and record format; detection does not establish validity | Available |
-| Structural validation | `datautil analyze validate INPUT --from FORMAT` | Parse records and check required fields, types, roles, nonempty messages, tool result references, and duplicate record IDs | Available |
-| Quality checks | `datautil analyze validate INPUT --from FORMAT --checks checks.yaml` | Apply configurable record and dataset constraints | Planned |
-| Export compatibility | `datautil analyze validate INPUT --from FORMAT --to FORMAT` | Check whether the target adapter can serialize each record without loss | Available |
+| Detection | `datautil convert INPUT --detect` | Identify likely container and record format; detection does not establish validity | Available |
+| Structural validation | `datautil check INPUT --only validate --from FORMAT` | Parse records and check required fields, types, roles, nonempty messages, tool result references, and duplicate record IDs | Available |
+| Quality checks | `datautil check INPUT --only validate --from FORMAT` (configurable checks remain planned) | Apply configurable record and dataset constraints | Planned |
+| Export compatibility | `datautil check INPUT --only validate --from FORMAT --to FORMAT` | Check whether the target adapter can serialize each record without loss | Available |
 
 No separate `--mode` switch is needed. `--checks` adds quality checks and `--to` adds target compatibility checks to the same validation pass.
 
@@ -408,7 +405,7 @@ The existing `--report` remains a JSONL summary artifact. A planned issue entry 
 ## Other operations
 
 - `analyze` measures conversation length, text length, observed thinking, tool calls, and role distributions. Histogram intervals are chosen from the input data.
-- `dedup scan` finds normalized exact matches, then uses MinHash LSH to propose near matches and exact Jaccard to confirm candidates. `dedup apply` consumes reviewed groups.
+- `dedup --scan` finds normalized exact matches, then uses MinHash LSH to propose near matches and exact Jaccard to confirm candidates. `dedup --apply` consumes reviewed groups.
 - `classify` calls an external model and writes per-record labels. `stats` consumes existing labels without model calls. A terminal percentage view for `stats --by domain` is planned; JSON output must remain available for scripts.
 - `sample` and `split` use a seed. `split --groups` keeps grouped records in one partition.
 - `run` executes configured steps in order and passes prior outputs by `@step_id`.
@@ -429,7 +426,7 @@ The earlier validation plan remains in the [validation layers](#validation-layer
 
 ### Large-file benchmark (phase 4, partial)
 
-The first implementation pass streams records for `sample`, `split`, `classify`, `analyze`, `clean`, and `dedup apply`. Temporary SQLite files hold IDs, group membership, or selection decisions. `dedup scan` stores normalized text and shingles in SQLite while retaining the `datasketch` MinHash LSH index and match graph in memory. Temporary disk use therefore grows with input size, and dedup scanning is not constant-memory.
+The first implementation pass streams records for `sample`, `split`, `label`, `check`, `clean`, and `dedup --apply`. Temporary SQLite files hold IDs, group membership, or selection decisions. `dedup --scan` stores normalized text and shingles in SQLite while retaining the `datasketch` MinHash LSH index and match graph in memory. Temporary disk use therefore grows with input size, and dedup scanning is not constant-memory.
 
 Measured on 5090x8 with Python 3.12 and `/usr/bin/time`, using 100,000 synthetic records in an 18 MB JSONL file (5,000 records for the candidate-heavy scan):
 
@@ -437,10 +434,10 @@ Measured on 5090x8 with Python 3.12 and `/usr/bin/time`, using 100,000 synthetic
 |---|---:|---:|---:|---:|---|
 | `sample --count 1000` | 127 MiB | 28 MiB | 1.77 s | 2.63 s | Output byte-identical |
 | `split --test-ratio 0.1` | 147 MiB | 31 MiB | 1.42 s | 4.51 s | 90,000 train / 10,000 test; deterministic assignment changed |
-| `dedup apply` with 10,000 pairs | 140 MiB | 29 MiB | 2.28 s | 3.92 s | Dataset output byte-identical |
-| `analyze --json` | 36 MiB | 28 MiB | 2.36 s | 2.70 s | Output byte-identical |
+| `dedup --apply` with 10,000 pairs | 140 MiB | 29 MiB | 2.28 s | 3.92 s | Dataset output byte-identical |
+| `check --only summary --json` | 36 MiB | 28 MiB | 2.36 s | 2.70 s | Output byte-identical |
 | `clean --rules` | 36 MiB | 28 MiB | 2.98 s | 3.24 s | Output byte-identical |
-| `dedup scan` on 5,000 similar records | 240 MiB | 176 MiB | 25.08 s | 49.90 s | Group file byte-identical |
+| `dedup --scan` on 5,000 similar records | 240 MiB | 176 MiB | 25.08 s | 49.90 s | Group file byte-identical |
 
 These are local measurements, not performance guarantees. The 5,000-record scan generated over three million LSH candidates; its cost is highly dependent on input similarity. Further work should benchmark less repetitive datasets, measure temporary disk use, and evaluate a disk-backed candidate index without changing the exact-match and Jaccard checks.
 
