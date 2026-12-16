@@ -1,4 +1,4 @@
-"""Tests for the concise 9-command CLI surface and legacy alias compatibility."""
+"""Tests for the concise top-level CLI surface and legacy alias compatibility."""
 
 import io
 import json
@@ -17,10 +17,11 @@ from datautil.conversation.transform import load_preset_rules, load_rules
 
 
 class ConciseCliTests(DatautilTestCase):
-    def test_top_level_help_exposes_only_nine_concise_commands(self):
+    def test_top_level_help_exposes_only_concise_commands(self):
         help_text = _parser().format_help()
         self.assertIn(
-            "{check,convert,clean,dedup,sample,split,label,pretrain,run}", help_text
+            "{check,convert,clean,dedup,decontam,sample,split,label,pretrain,run}",
+            help_text,
         )
         for legacy in ("format ", "analyze ", "prepare ", "pipeline "):
             self.assertNotIn(f"\n    {legacy}", help_text)

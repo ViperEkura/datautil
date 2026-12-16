@@ -119,7 +119,10 @@ class OpenAIMessagesAdapter:
                     if not (
                         isinstance(call_id, str)
                         and isinstance(func_name, str)
-                        and isinstance(func_args, str)
+                        and (
+                            isinstance(func_args, str)
+                            or isinstance(func_args, dict)
+                        )
                     ):
                         raise DataError(
                             "invalid_tool_call",

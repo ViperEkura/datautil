@@ -47,8 +47,10 @@ def dedup_scan(
 
     if not 0 < threshold <= 1:
         raise DataError("invalid_argument", "threshold must be between 0 and 1")
-    if scope not in {"conversation", "user"}:
-        raise DataError("invalid_argument", "scope must be conversation or user")
+    if scope not in {"conversation", "user", "prompt", "response"}:
+        raise DataError(
+            "invalid_argument", "scope must be conversation, user, prompt, or response"
+        )
     unscannable = 0
     lsh = None
     if threshold < 1:

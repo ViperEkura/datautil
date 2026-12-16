@@ -23,12 +23,15 @@ Use `python -m pip install .` in a new environment. The current distribution nam
 | `check` | Single-pass validation, conversation summary, and intra-sample repetition diagnostics (`--only`, `--sample`, `--to`, `--json`, `-o`) |
 | `convert` | Convert JSON/JSONL/Parquet storage and record formats (`--detect`, `--list-formats`) |
 | `clean` | Apply YAML cleaning/filtering rules (`--rules`) or built-in presets (`--preset sft-anti-repetition`) |
-| `dedup` | One-step conversation deduplication (or `--scan-only` / `--apply-groups` for review) |
+| `dedup` | One-step conversation deduplication (or `--scan-only` / `--apply-groups` for review); `--scope` covers conversation, user, prompt, or response text |
+| `decontam` | Remove conversations overlapping protected evaluation references (`--references`, `--window`, `--min-reference-chars`) |
 | `sample` | Deterministic seeded conversation sampling |
 | `split` | Train/test split with optional `--groups` leakage protection |
 | `label` | External OpenAI-compatible model labeling, or `--stats` over existing label files |
 | `pretrain` | Pretraining corpus workflows (`pretrain build`, `pretrain index`) |
 | `run` | Execute a multi-step YAML pipeline |
+
+OpenAI tool calls may carry `function.arguments` either as a JSON object or as a JSON object string; object arguments are preserved through conversion, cleaning, and deduplication output.
 
 Use `datautil COMMAND --help` for parameters. All previous grouped commands (`format list|detect|convert`, `analyze inspect|validate|summary|repetition|labels|classify`, `prepare clean|dedup|sample|split|build|pretrain-index`, `pipeline run`) and older flat spellings (`formats`, `detect`, `inspect`, `validate`, `analyze`, `stats`, `classify`, `pretrain run`) remain supported aliases for backward compatibility.
 
@@ -183,7 +186,17 @@ datautil dedup openai.jsonl -o /tmp/groups.jsonl --scope conversation --scan-onl
 datautil dedup openai.jsonl --apply-groups /tmp/groups.jsonl -o /tmp/unique.jsonl
 ```
 
-The default `--scope conversation` compares complete conversations. `--scope user` compares only user messages, so the same prompt with different answers can enter one group. Scanning finds normalized exact matches first, then uses MinHash LSH to propose near matches and exact Jaccard similarity to confirm them. LSH can still miss near duplicates. Legacy `dedup scan` / `dedup apply` and `prepare dedup scan` / `apply` remain supported.
+The default `--scope conversation` compares complete conversations. `--scope user` compares only user messages, so the same prompt with different answers can enter one group. `--scope prompt` compares non-assistant prompt text (system/user/tool content), and `--scope response` compares assistant responses including thinking and tool calls. Running `dedup` once per scope enforces prompt-level and response-level uniqueness separately. Scanning finds normalized exact matches first, then uses MinHash LSH to propose near matches and exact Jaccard similarity to confirm them. LSH can still miss near duplicates. Legacy `dedup scan` / `dedup apply` and `prepare dedup scan` / `apply` remain supported.
+
+## Decontaminate against evaluation references
+
+```bash
+datautil decontam train.jsonl -o clean.jsonl --references eval_refs/
+datautil decontam train.jsonl -o clean.jsonl --references eval_refs/MMLU.jsonl eval_refs/HumanEval.jsonl \
+  --window 64 --min-reference-chars 8 --report decontam-report.jsonl
+```
+
+Each reference file is one benchmark; when a directory is given, relative paths without suffixes become benchmark names, and files whose names start with `.` or `_` are ignored (so a manifest or README can live next to the data). JSON, JSONL, Parquet, and plain-text references are supported, and every string value inside a record is indexed. References are fingerprinted by raw, NFKC+casefold normalized, and alphanumeric-only SHA-256, plus overlapping windows of `--window` alphanumeric characters (default 64). Every message content, thinking field, and tool-call argument is checked; a record with any hit is removed. The report records reference file SHA-256 values, hash/window counts, per-benchmark and per-kind hit counts, and up to `--max-matches` match details. Short reference strings below `--min-reference-chars` are skipped. This is surface overlap only; paraphrases and translations are not caught.
 
 ## Label and summarize domains
 

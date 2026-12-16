@@ -26,6 +26,7 @@ _ALLOWED_PIPELINE_OPERATIONS = frozenset(
         "dedup",
         "dedup scan",
         "dedup apply",
+        "decontam",
         "label",
         "classify",
         "stats",
@@ -46,6 +47,7 @@ _PATH_KEYS = frozenset(
         "labels",
         "taxonomy",
         "rules",
+        "references",
     }
 )
 
@@ -136,6 +138,11 @@ class PipelineRunner:
                     and not Path(value).is_absolute()
                 ):
                     value = str(base / value)
+                elif key == "references" and isinstance(value, list):
+                    value = [
+                        item if Path(str(item)).is_absolute() else str(base / str(item))
+                        for item in value
+                    ]
                 elif key == "format_config" and isinstance(value, list):
                     value = [_resolve_path(base, item) for item in value]
                 elif (

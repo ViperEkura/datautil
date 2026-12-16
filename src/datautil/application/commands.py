@@ -24,6 +24,7 @@ from datautil.common.storage import STORAGE_BACKENDS
 from datautil.conversation.analysis import analyze_dataset
 from datautil.conversation.check import check_dataset, parse_check_sections
 from datautil.conversation.classification import OpenAICompatibleClassifier, load_labels
+from datautil.conversation.contamination import decontaminate_file
 from datautil.conversation.dedup import dedup_apply_file, dedup_file, dedup_scan
 from datautil.conversation.formats import use_profiles
 from datautil.conversation.reader import read_records, replayable_input, source_format
@@ -489,6 +490,18 @@ def _execute(
                     groups_output=getattr(args, "groups_out", None),
                 ),
             )
+        return 0
+    if args.command == "decontam":
+        result = decontaminate_file(
+            args.input,
+            args.output,
+            args.references,
+            source=args.source_format,
+            window_chars=args.window,
+            min_chars=args.min_reference_chars,
+            max_matches=args.max_matches,
+        )
+        _report(args, result)
         return 0
     if args.command == "classify":
         summary, exit_code = _run_classify(args)

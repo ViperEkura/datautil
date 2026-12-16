@@ -182,7 +182,9 @@ def _build_legacy_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--from", dest="source_format")
     scan_p.add_argument("--threshold", type=float, default=0.8)
     scan_p.add_argument(
-        "--scope", choices=["conversation", "user"], default="conversation"
+        "--scope",
+        choices=["conversation", "user", "prompt", "response"],
+        default="conversation",
     )
     scan_p.add_argument("--report")
     _add_profile_option(scan_p)
@@ -497,9 +499,9 @@ def _parser() -> argparse.ArgumentParser:
     dedup.add_argument("--threshold", type=float, default=0.8)
     dedup.add_argument(
         "--scope",
-        choices=["conversation", "user"],
+        choices=["conversation", "user", "prompt", "response"],
         default="conversation",
-        help="Compare the full conversation or only user messages",
+        help="Compare the full conversation, only user messages, non-assistant prompt text, or assistant response text",
     )
     dedup.add_argument("--keep", choices=["first"], default="first")
     dedup.add_argument(
@@ -521,7 +523,45 @@ def _parser() -> argparse.ArgumentParser:
     _add_profile_option(dedup)
     dedup.set_defaults(command="dedup")
 
-    # 5. sample
+    # 5. decontam
+    decontam = root.add_parser(
+        "decontam",
+        help="Remove conversations overlapping protected evaluation references",
+        description="Screen conversations against evaluation reference files using exact, normalized, alphanumeric, and configurable window-overlap fingerprints.",
+    )
+    decontam.add_argument("input")
+    decontam.add_argument("-o", "--output", required=True)
+    decontam.add_argument("--from", dest="source_format")
+    decontam.add_argument(
+        "--references",
+        nargs="+",
+        required=True,
+        metavar="PATH",
+        help="Reference files or directories; one benchmark per file",
+    )
+    decontam.add_argument(
+        "--window",
+        type=int,
+        default=64,
+        help="Window length in characters for overlap screening (default 64, minimum 8)",
+    )
+    decontam.add_argument(
+        "--min-reference-chars",
+        type=int,
+        default=8,
+        help="Ignore reference strings shorter than this (default 8)",
+    )
+    decontam.add_argument(
+        "--max-matches",
+        type=int,
+        default=100,
+        help="Retain at most N match details in the report (default 100)",
+    )
+    decontam.add_argument("--report")
+    _add_profile_option(decontam)
+    decontam.set_defaults(command="decontam")
+
+    # 6. sample
     sample = root.add_parser(
         "sample",
         help="Select a deterministic conversation sample",

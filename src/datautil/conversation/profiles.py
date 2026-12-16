@@ -262,12 +262,12 @@ class YamlFormatAdapter:
                 parsed_calls = []
                 for call in calls:
                     function = call.get("function") if isinstance(call, dict) else None
-                    if not isinstance(function, dict) or not all(
-                        isinstance(value, str)
-                        for value in (
-                            call.get("id"),
-                            function.get("name"),
-                            function.get("arguments"),
+                    if not isinstance(function, dict) or not (
+                        isinstance(call.get("id"), str)
+                        and isinstance(function.get("name"), str)
+                        and (
+                            isinstance(function.get("arguments"), str)
+                            or isinstance(function.get("arguments"), dict)
                         )
                     ):
                         raise DataError(

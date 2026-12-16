@@ -14,6 +14,7 @@ COMMAND_PATHS: Dict[str, str] = {
     "convert": "convert",
     "clean": "clean",
     "dedup": "dedup",
+    "decontam": "decontam",
     "sample": "sample",
     "split": "split",
     "label": "label",
@@ -87,7 +88,16 @@ def route_argv(argv: Sequence[str]) -> Tuple[bool, List[str]]:
     name = args[0]
 
     # Direct primary commands
-    if name in {"check", "convert", "clean", "sample", "split", "label", "run"}:
+    if name in {
+        "check",
+        "convert",
+        "clean",
+        "decontam",
+        "sample",
+        "split",
+        "label",
+        "run",
+    }:
         return False, args
 
     if name == "dedup":

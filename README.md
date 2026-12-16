@@ -21,7 +21,8 @@ datautil
 ├── check INPUT [--only validate,summary,repetition] [--sample N] [--json] [-o FLAGGED.jsonl]
 ├── convert [INPUT] [-o OUTPUT] [--from FORMAT] [--to FORMAT] [--detect] [--list-formats]
 ├── clean INPUT -o OUTPUT (--rules RULES.yaml | --preset sft-anti-repetition) [--from FORMAT]
-├── dedup INPUT -o OUTPUT [--threshold 0.8] [--scope conversation|user] [--scan-only | --apply-groups GROUPS]
+├── dedup INPUT -o OUTPUT [--threshold 0.8] [--scope conversation|user|prompt|response] [--scan-only | --apply-groups GROUPS]
+├── decontam INPUT -o OUTPUT --references PATH [PATH ...] [--window 64] [--min-reference-chars 8]
 ├── sample INPUT -o OUTPUT --count N [--seed 42]
 ├── split INPUT --train TRAIN --test TEST [--groups GROUPS.jsonl]
 ├── label INPUT (--sample N | --all) -o LABELS.jsonl | --stats [--by domain|usage_topic]
@@ -147,6 +148,10 @@ steps:
 ```
 
 `prepare dedup scan` first finds exact matches of normalized text with SHA-256, then uses `datasketch` MinHash LSH to find near-match candidates, which are checked with exact 5-character-shingle Jaccard similarity. At `--threshold 1`, exact shingle sets are compared directly. `--scope conversation` (default) compares the whole conversation, including roles, text, tool names, and arguments; `--scope user` compares only user messages. Records without usable user text remain singletons in user scope and are counted in the report. Review candidate groups before `prepare dedup apply`; `pairs[].match` identifies `exact` or `near` edges. LSH may miss near matches, and rescanning can change groups because its candidate index differs from earlier versions. Older group files still work with `prepare dedup apply` and `prepare split --groups`, which keeps each group wholly in one partition. The output format follows its filename extension: `.jsonl` and `.ndjson` are line-delimited; `.json` is an array. Conversion fails by default if the destination cannot represent the source data.
+
+`--scope prompt` compares non-assistant prompt text and `--scope response` compares assistant responses (content, thinking, and tool calls). Running `dedup` once per scope enforces prompt-level and response-level uniqueness separately.
+
+`decontam` screens conversations against protected evaluation references. Each reference file is one benchmark (a directory keeps relative paths as benchmark names). References are indexed by raw, NFKC+casefold normalized, and alphanumeric-only SHA-256 plus overlapping windows of `--window` alphanumeric characters (default 64, minimum 8); a record is removed when any user/assistant content, thinking, or tool-call argument matches. The report lists reference file hashes, per-benchmark and per-kind counts, and sample matches. Matching is surface overlap only: paraphrases and translations are not caught. Short reference strings below `--min-reference-chars` are ignored to limit false positives.
 
 For large inputs, `prepare sample`, `prepare split`, `analyze classify`, and `prepare dedup apply` stream records and use temporary SQLite indexes where needed. `prepare dedup scan` stores normalized text and shingles on disk, but its MinHash LSH index and matched groups still grow with input size. These commands need temporary disk space. A fixed seed gives repeatable results; `prepare split` assignments can differ from versions that shuffled all records in memory. `prepare dedup apply` includes at most 1,000 decisions in its summary and sets `decisions_truncated` when more were made.
 

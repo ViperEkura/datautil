@@ -8,7 +8,7 @@ from typing import Any
 class ToolCall:
     id: str
     name: str
-    arguments: str
+    arguments: str | dict[str, Any]
 
 
 @dataclass(frozen=True)

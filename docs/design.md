@@ -30,9 +30,9 @@ accepts every storage/record combination and also raw records when both
 `--from` and `--to` are omitted. Existing conversation analysis and preparation
 operations reuse these backends; `pretrain build` composes document field
 mappings with them. Standalone document inspection, validation, and reviewable
-document/paragraph dedup remain planned, as do `analyze score`,
-`analyze contamination scan`, and `pipeline validate`. Help registers only
-implemented primary actions.
+document/paragraph dedup remain planned, as do `analyze score` and
+`pipeline validate`. `decontam` provides initial conversation-level benchmark
+decontamination. Help registers only implemented primary actions.
 
 ### Storage and record composition
 
@@ -360,7 +360,9 @@ The first `gopher` and `c4` presets in `pretrain/quality.py` are explicitly opt-
 
 P1 perplexity scoring uses an AstrAI-trained small LM served locally on the eight-RTX-5090 host. The CLI streams documents in batches to the serving endpoint and writes `record_id`, token count, total negative log-likelihood, mean negative log-likelihood, perplexity, model and tokenizer identifiers, context window, stride, and failures to a separate artifact. There is no third-party API charge, but GPU time and serving capacity still need budgeting. Define truncation and sliding-window behavior, retry semantics, and deterministic ordering before using scores as filters. Calibrate score distributions by language and source; a global perplexity cutoff would mix unlike populations.
 
-Benchmark decontamination should precede evaluation-driven recipe selection. Build versioned protected references for MMLU, HumanEval, and GSM8K from the exact evaluation snapshots in use. Normalize prose and code separately, index configurable word/token n-grams, retrieve candidates, and verify overlap spans against source documents before quarantine or removal. Report benchmark, split, reference version, normalization, n, matched span, document ID, and decision; keep train and evaluation references separate. Common short phrases are not sufficient evidence by themselves, and n-gram matching does not catch paraphrases or translated copies. Compare evaluation results on full and clean subsets and do not treat a contaminated score as a clean capability estimate. The [GPT-3 paper](https://arxiv.org/abs/2005.14165) documents an n-gram overlap analysis; [rephrasing research](https://arxiv.org/abs/2311.04850) describes a limitation of surface matching.
+Benchmark decontamination should precede evaluation-driven recipe selection. Build versioned protected references for MMLU, HumanEval, and GSM8K from the exact evaluation snapshots in use. Normalize prose and code separately, index configurable word/token n-grams, retrieve candidates, and verify overlap spans against source documents before quarantine or removal. Report benchmark, split, reference version, normalization, n, matched span, document ID, and decision; keep train and evaluation references separate. Common short phrases are not sufficient evidence by themselves, and n-gram matching does not catch paraphrases or translated copies.
+
+`decontam` is the first conversation-level implementation. It loads one benchmark per reference file, records file SHA-256 values, and applies raw, normalized, and alphanumeric SHA-256 fingerprints plus fixed-width alphanumeric window overlap to message content, thinking, and tool-call arguments. It reports matched section, role, kind, and excerpt, removes matching records, and leaves all reported reference metadata in the report. Span offsets, code-specific normalization, split handling, and a reviewable quarantine workflow remain planned. Compare evaluation results on full and clean subsets and do not treat a contaminated score as a clean capability estimate. The [GPT-3 paper](https://arxiv.org/abs/2005.14165) documents an n-gram overlap analysis; [rephrasing research](https://arxiv.org/abs/2311.04850) describes a limitation of surface matching.
 
 ## Validation layers
 

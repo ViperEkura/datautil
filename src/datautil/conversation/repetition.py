@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import dataclass
+import json
 import re
 import tempfile
 from typing import Any
@@ -196,7 +197,12 @@ def inspect_conversation_repetition(
 
         if message.tool_calls:
             for call in message.tool_calls:
-                sig = (call.name, call.arguments)
+                arguments = call.arguments
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(
+                        arguments, ensure_ascii=False, sort_keys=True
+                    )
+                sig = (call.name, arguments)
                 if sig == last_tool_sig:
                     consecutive_tool_repeats += 1
                 else:
