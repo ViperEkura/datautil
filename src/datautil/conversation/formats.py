@@ -119,7 +119,10 @@ class OpenAIMessagesAdapter:
                     if not (
                         isinstance(call_id, str)
                         and isinstance(func_name, str)
-                        and isinstance(func_args, str)
+                        and (
+                            isinstance(func_args, str)
+                            or isinstance(func_args, dict)
+                        )
                     ):
                         raise DataError(
                             "invalid_tool_call",
@@ -176,8 +179,8 @@ class OpenAIMessagesAdapter:
                 value["tool_call_id"] = item.tool_call_id
             if item.name:
                 value["name"] = item.name
-            if item.thinking is not None:
-                value["reasoning_content"] = item.thinking
+            if item.reasoning_content is not None:
+                value["reasoning_content"] = item.reasoning_content
             append_msg(value)
         if not record.metadata:
             return {"id": record.record_id, "messages": messages}
@@ -234,7 +237,7 @@ class ShareGPTAdapter:
                 item.role not in self.inverse
                 or item.tool_calls
                 or item.tool_call_id
-                or item.thinking is not None
+                or item.reasoning_content is not None
             ):
                 raise DataError(
                     "lossy_conversion",
@@ -287,7 +290,7 @@ class AlpacaAdapter:
             len(messages) != 2
             or [m.role for m in messages] != ["user", "assistant"]
             or any(
-                m.tool_calls or m.tool_call_id or m.thinking is not None
+                m.tool_calls or m.tool_call_id or m.reasoning_content is not None
                 for m in messages
             )
         ):
@@ -396,7 +399,7 @@ def validate_record(record: DatasetRecord) -> None:
                 f"messages[{index}] has unknown role {role!r}",
                 record.source_location,
             )
-        if not message.content and not message.tool_calls and not message.thinking:
+        if not message.content and not message.tool_calls and not message.reasoning_content:
             raise DataError(
                 "empty_message",
                 f"messages[{index}] has no content, thinking, or tool call",

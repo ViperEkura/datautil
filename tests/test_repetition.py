@@ -11,17 +11,17 @@ import yaml
 from support import DatautilTestCase, write_jsonl
 
 from datautil.application.commands import execute
-from datautil.application.parser import _parser
+from datautil.application.parser import build_parser
 from datautil.application.results import CommandSpec
 from datautil.cli import main
 from datautil.common.errors import DataError
-from datautil.common.io import iter_raw
-from datautil.common.repetition import (
+from datautil.common.storage import iter_raw
+from datautil.common.repetition_metrics import (
     detect_trailing_loop,
     has_unclosed_code_fence,
     measure_text_repetition,
 )
-from datautil.conversation.transform import load_rules, validate_rules
+from datautil.conversation.cleaning import load_rules, validate_rules
 from datautil.pretrain.model import DocumentRecord
 from datautil.pretrain.quality import document_quality_issues, validate_document_quality
 
@@ -199,11 +199,23 @@ class RepetitionTests(DatautilTestCase):
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             self.assertEqual(
-                main(["analyze", "repetition", str(source), "--from", "openai-messages"]),
+                main(
+                    [
+                        "check",
+                        str(source),
+                        "--only",
+                        "repetition",
+                        "--from",
+                        "openai-messages",
+                        "--json",
+                    ]
+                ),
                 0,
             )
-        summary = json.loads(stdout.getvalue())
-        self.assertEqual(summary["command"], "repetition")
+        parsed_report = json.loads(stdout.getvalue())
+        self.assertEqual(parsed_report["command"], "check")
+        self.assertEqual(parsed_report["sections"], ["repetition"])
+        summary = parsed_report["repetition"]
         self.assertEqual(summary["record_count"], 7)
         self.assertEqual(summary["flagged_count"], 5)
         self.assertEqual(summary["reason_counts"]["trailing_loop"], 2)
@@ -225,15 +237,17 @@ class RepetitionTests(DatautilTestCase):
             self.assertEqual(
                 main(
                     [
-                        "analyze",
-                        "repetition",
+                        "check",
                         str(source),
+                        "--only",
+                        "repetition",
                         "--from",
                         "openai-messages",
                         "-o",
                         str(flagged),
                         "--report",
                         str(report),
+                        "--json",
                     ]
                 ),
                 0,
@@ -252,16 +266,17 @@ class RepetitionTests(DatautilTestCase):
         by_id = {row["record_id"]: row for row in rows}
         self.assertEqual(by_id["thinking-loop"]["trailing_loop_source"], "thinking")
         self.assertEqual(by_id["tool-loop"]["max_repeated_tool_calls"], 3)
-        self.assertEqual(next(iter_raw(str(report)))[1]["flagged_count"], 5)
+        self.assertEqual(next(iter_raw(str(report)))[1]["repetition"]["flagged_count"], 5)
 
         # Invalid thresholds fail cleanly with exit code 1
         with redirect_stderr(io.StringIO()):
             self.assertEqual(
                 main(
                     [
-                        "analyze",
-                        "repetition",
+                        "check",
                         str(source),
+                        "--only",
+                        "repetition",
                         "--min-compression-ratio",
                         "0",
                     ]
@@ -340,7 +355,6 @@ class RepetitionTests(DatautilTestCase):
             self.assertEqual(
                 main(
                     [
-                        "prepare",
                         "clean",
                         str(source),
                         "-o",
@@ -412,14 +426,15 @@ class RepetitionTests(DatautilTestCase):
                     "steps": [
                         {
                             "id": "rep_check",
-                            "command": "analyze repetition",
+                            "command": "check",
+                            "only": "repetition",
                             "input": "input.jsonl",
                             "from": "openai-messages",
                             "output": "flagged.jsonl",
                         },
                         {
                             "id": "cleaned",
-                            "command": "prepare clean",
+                            "command": "clean",
                             "input": "input.jsonl",
                             "output": "cleaned.jsonl",
                             "from": "openai-messages",
@@ -435,7 +450,7 @@ class RepetitionTests(DatautilTestCase):
             ),
             encoding="utf-8",
         )
-        parsed = _parser().parse_args(["pipeline", "run", str(config)])
+        parsed = build_parser().parse_args(["run", str(config)])
         result = execute(CommandSpec(parsed.command, vars(parsed)))
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(

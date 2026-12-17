@@ -7,7 +7,7 @@ from unittest.mock import patch
 from support import DatautilTestCase, write_jsonl
 
 from datautil.cli import main
-from datautil.common.io import iter_raw
+from datautil.common.storage import iter_raw
 from datautil.conversation.reader import read_records
 from datautil.conversation.sampling import sample_records
 
@@ -124,12 +124,11 @@ class StreamingTests(DatautilTestCase):
             main(
                 [
                     "dedup",
-                    "apply",
                     str(source),
-                    "--groups",
-                    str(groups),
                     "-o",
                     str(output),
+                    "--apply",
+                    str(groups),
                     "--keep",
                     "first",
                     "--report",
@@ -140,7 +139,7 @@ class StreamingTests(DatautilTestCase):
         )
         self.assertEqual([row["id"] for _, row in iter_raw(str(output))], ["r0000"])
         summary = next(iter_raw(str(report)))[1]
-        self.assertEqual(summary["removed_count"], 1199)
+        self.assertEqual(summary["dropped_count"], 1199)
         self.assertEqual(len(summary["decisions"]), 1000)
         self.assertTrue(summary["decisions_truncated"])
 
@@ -188,25 +187,33 @@ class StreamingTests(DatautilTestCase):
         with redirect_stdout(captured):
             status = main(
                 [
-                    "validate",
+                    "check",
                     str(source),
+                    "--only",
+                    "validate",
                     "--from",
                     "openai-messages",
                     "--max-errors",
                     "2",
+                    "--json",
                 ]
             )
         summary = json.loads(captured.getvalue())
+        validation = summary["validation"]
         self.assertEqual(status, 1)
         self.assertEqual(
-            (summary["read_count"], summary["issue_count"], len(summary["issues"])),
+            (
+                summary["read_count"],
+                validation["issue_count"],
+                len(validation["issues"]),
+            ),
             (5, 3, 2),
         )
         self.assertEqual(
-            [item["code"] for item in summary["issues"]],
+            [item["code"] for item in validation["issues"]],
             ["invalid_json", "duplicate_record_id"],
         )
-        self.assertTrue(summary["issues_truncated"])
+        self.assertTrue(validation["issues_truncated"])
 
     def test_stdin_records_without_ids_remain_deterministic(self):
         payload = (

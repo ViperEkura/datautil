@@ -17,7 +17,7 @@ from support import DatautilTestCase, write_jsonl
 import datautil
 from datautil.cli import main
 from datautil.common.errors import DataError
-from datautil.common.io import iter_raw, output_writer
+from datautil.common.storage import iter_raw, output_writer
 from datautil.common.storage import ParquetStorageBackend
 
 
@@ -45,10 +45,10 @@ class StorageTests(DatautilTestCase):
         ]
         write_jsonl(source, rows)
         self.assertEqual(
-            self.run_cli(["format", "convert", str(source), "-o", str(parquet)]), 0
+            self.run_cli(["convert", str(source), "-o", str(parquet)]), 0
         )
         self.assertEqual(
-            self.run_cli(["format", "convert", str(parquet), "-o", str(restored)]), 0
+            self.run_cli(["convert", str(parquet), "-o", str(restored)]), 0
         )
         self.assertEqual([raw for _, raw in iter_raw(str(restored))], rows)
         self.assertIn("late", pq.ParquetFile(parquet).schema_arrow.names)
@@ -85,7 +85,6 @@ class StorageTests(DatautilTestCase):
         self.assertEqual(
             self.run_cli(
                 [
-                    "format",
                     "convert",
                     str(source),
                     "--from",
@@ -101,7 +100,6 @@ class StorageTests(DatautilTestCase):
         self.assertEqual(
             self.run_cli(
                 [
-                    "format",
                     "convert",
                     str(parquet),
                     "--to",
@@ -115,13 +113,13 @@ class StorageTests(DatautilTestCase):
         self.assertEqual([raw for _, raw in iter_raw(str(restored))], rows)
         self.assertEqual(
             self.run_cli(
-                ["analyze", "validate", str(parquet), "--from", "openai-messages"]
+                ["check", str(parquet), "--only", "validate", "--from", "openai-messages"]
             ),
             0,
         )
         self.assertEqual(
             self.run_cli(
-                ["prepare", "sample", str(parquet), "-o", str(sample), "--count", "1"]
+                ["sample", str(parquet), "-o", str(sample), "--count", "1"]
             ),
             0,
         )
@@ -130,7 +128,6 @@ class StorageTests(DatautilTestCase):
         self.assertEqual(
             self.run_cli(
                 [
-                    "format",
                     "convert",
                     str(parquet),
                     "--to",
@@ -156,7 +153,6 @@ class StorageTests(DatautilTestCase):
         self.assertEqual(
             self.run_cli(
                 [
-                    "format",
                     "convert",
                     str(source),
                     "--format-config",
@@ -204,7 +200,6 @@ class StorageTests(DatautilTestCase):
         self.assertEqual(
             self.run_cli(
                 [
-                    "format",
                     "convert",
                     str(source),
                     "--format-config",
@@ -225,7 +220,6 @@ class StorageTests(DatautilTestCase):
         self.assertEqual(
             self.run_cli(
                 [
-                    "format",
                     "convert",
                     str(parquet),
                     "--format-config",
@@ -258,13 +252,13 @@ class StorageTests(DatautilTestCase):
         pq.write_table(pa.Table.from_pylist(rows), source)
         self.assertEqual(next(iter_raw(str(source)))[1], rows[0])
         self.assertEqual(
-            self.run_cli(["format", "convert", str(source), "-o", str(output)]), 0
+            self.run_cli(["convert", str(source), "-o", str(output)]), 0
         )
         self.assertEqual(next(iter_raw(str(output)))[1], rows[0])
         unsupported = self.root / "out.jsonl"
         unsupported.write_text("keep this file", encoding="utf-8")
         self.assertEqual(
-            self.run_cli(["format", "convert", str(source), "-o", str(unsupported)]), 1
+            self.run_cli(["convert", str(source), "-o", str(unsupported)]), 1
         )
         self.assertEqual(unsupported.read_text(encoding="utf-8"), "keep this file")
 
@@ -274,13 +268,13 @@ class StorageTests(DatautilTestCase):
         write_jsonl(source, [{"value": 1}, {"value": "incompatible"}])
         target.write_bytes(b"original")
         self.assertEqual(
-            self.run_cli(["format", "convert", str(source), "-o", str(target)]), 1
+            self.run_cli(["convert", str(source), "-o", str(target)]), 1
         )
         self.assertEqual(target.read_bytes(), b"original")
         write_jsonl(source, [{"value": 1}])
         self.assertEqual(
             self.run_cli(
-                ["format", "convert", str(source), "-o", str(target), "--dry-run"]
+                ["convert", str(source), "-o", str(target), "--dry-run"]
             ),
             0,
         )
@@ -297,7 +291,6 @@ class StorageTests(DatautilTestCase):
         self.assertEqual(
             self.run_cli(
                 [
-                    "format",
                     "convert",
                     str(source),
                     "-o",
@@ -313,7 +306,6 @@ class StorageTests(DatautilTestCase):
         self.assertEqual(
             self.run_cli(
                 [
-                    "format",
                     "convert",
                     str(parquet),
                     "--from",
@@ -333,12 +325,12 @@ class StorageTests(DatautilTestCase):
         parquet = self.root / "empty.parquet"
         source.write_text("", encoding="utf-8")
         self.assertEqual(
-            self.run_cli(["format", "convert", str(source), "-o", str(parquet)]), 0
+            self.run_cli(["convert", str(source), "-o", str(parquet)]), 0
         )
         self.assertEqual(list(iter_raw(str(parquet))), [])
         write_jsonl(source, [{}, {"empty": {}}])
         self.assertEqual(
-            self.run_cli(["format", "convert", str(source), "-o", str(parquet)]), 0
+            self.run_cli(["convert", str(source), "-o", str(parquet)]), 0
         )
         self.assertEqual(
             [raw for _, raw in iter_raw(str(parquet))], [{}, {"empty": {}}]
@@ -364,7 +356,7 @@ class StorageTests(DatautilTestCase):
             ),
             encoding="utf-8",
         )
-        self.assertEqual(self.run_cli(["prepare", "build", str(config)]), 0)
+        self.assertEqual(self.run_cli(["pretrain", "build", str(config)]), 0)
         self.assertEqual(
             next(iter_raw(str(self.root / "output.data"), "parquet"))[1]["text"],
             "One document",
@@ -382,7 +374,6 @@ class StorageTests(DatautilTestCase):
                 sys.executable,
                 "-m",
                 "datautil",
-                "format",
                 "convert",
                 str(source),
                 "-o",
@@ -399,7 +390,6 @@ class StorageTests(DatautilTestCase):
                 sys.executable,
                 "-m",
                 "datautil",
-                "format",
                 "convert",
                 "-",
                 "--input-storage",

@@ -10,8 +10,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from support import DatautilTestCase
 
-from datautil.pretrain import manifest_pipeline as pipeline
-from datautil.pretrain.manifest_index import extract, normalize, verify_pair
+from datautil.pretrain import staged as pipeline
+from datautil.pretrain.index import extract, normalize, verify_pair
 
 
 class VerificationTests(DatautilTestCase):

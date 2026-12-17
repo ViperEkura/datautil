@@ -6,7 +6,7 @@ from support import DatautilTestCase, write_jsonl
 
 from datautil.cli import main
 from datautil.common.errors import DataError
-from datautil.common.io import iter_raw
+from datautil.common.storage import iter_raw
 from datautil.conversation.reader import read_records
 
 
@@ -106,9 +106,14 @@ class FormatTests(DatautilTestCase):
         captured = io.StringIO()
         with redirect_stdout(captured):
             self.assertEqual(
-                main(["validate", str(path), "--from", "openai-messages"]), 0
+                main(
+                    ["check", str(path), "--only", "validate", "--from", "openai-messages", "--json"]
+                ),
+                0,
             )
-        self.assertEqual(json.loads(captured.getvalue())["issue_count"], 0)
+        self.assertEqual(
+            json.loads(captured.getvalue())["validation"]["issue_count"], 0
+        )
 
     def test_clickhouse_json_each_row_profile(self):
         source = self.root / "clickhouse-export.json"
@@ -168,8 +173,10 @@ class FormatTests(DatautilTestCase):
             self.assertEqual(
                 main(
                     [
-                        "analyze",
+                        "check",
                         str(source),
+                        "--only",
+                        "summary",
                         "--format-config",
                         str(profile),
                         "--from",
@@ -319,8 +326,10 @@ class FormatTests(DatautilTestCase):
             self.assertEqual(
                 main(
                     [
-                        "analyze",
+                        "check",
                         str(output),
+                        "--only",
+                        "summary",
                         "--format-config",
                         str(profile),
                         "--from",

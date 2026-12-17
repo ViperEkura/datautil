@@ -6,7 +6,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from support import DatautilTestCase
 
-from datautil.pretrain.manifest_index import (
+from datautil.pretrain.index import (
     code_equal,
     code_tokens,
     content_features,
@@ -14,7 +14,7 @@ from datautil.pretrain.manifest_index import (
     normalize,
     verify_pair,
 )
-from datautil.pretrain.manifest_pipeline import EDGE, resolve_edges, run
+from datautil.pretrain.staged import EDGE, resolve_edges, run
 
 
 class StagedDedupTests(DatautilTestCase):

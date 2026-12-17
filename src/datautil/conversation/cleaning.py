@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import copy
+import multiprocessing as mp
+import os
 import tempfile
 from collections import Counter
 from dataclasses import replace
@@ -11,7 +13,7 @@ import yaml
 
 from datautil.common.errors import DataError
 from datautil.common.index import DiskIndex
-from datautil.common.io import container_for, iter_raw, output_writer
+from datautil.common.storage import storage_for, iter_raw, output_writer
 from datautil.conversation.formats import ADAPTERS, validate_record
 from datautil.conversation.model import Conversation, DatasetRecord, Message
 from datautil.conversation.reader import (
@@ -372,7 +374,7 @@ def apply_rules(
                 if (
                     not message.content
                     and not message.tool_calls
-                    and not message.thinking
+                    and not message.reasoning_content
                 ):
                     changed = True
                     continue
@@ -397,7 +399,7 @@ def apply_rules(
                         message.tool_calls,
                         message.tool_call_id,
                         message.name,
-                        message.thinking,
+                        message.reasoning_content,
                     )
                 )
             else:
@@ -414,12 +416,43 @@ def apply_rules(
     return current, None
 
 
+
+_FORK_CLEAN_STATE: tuple[Any, list[dict[str, Any]], Any] | None = None
+
+
+def _fork_clean_batch(
+    batch: list[tuple[str, Any]]
+) -> list[tuple[str, str, int | None, Any]]:
+    state = _FORK_CLEAN_STATE
+    assert state is not None
+    adapter, rules, run_flags = state
+    out: list[tuple[str, str, int | None, Any]] = []
+    for location, raw in batch:
+        record = adapter.parse(raw, location)
+        transformed, drop_index = apply_rules(
+            record, rules, _rep_flags_by_rule=run_flags
+        )
+        if transformed is None:
+            out.append((record.record_id, location, drop_index, None))
+            continue
+        validate_record(transformed)
+        out.append((record.record_id, location, None, adapter.serialize(transformed)))
+    return out
+
+
 def transform_dataset(
     input_path: str,
     output_path: str,
     source_format: str | None,
     rules: list[dict[str, Any]],
+    *,
+    workers: int = 1,
 ) -> dict[str, Any]:
+    if type(workers) is not int or workers < 1:
+        raise DataError("invalid_argument", "workers must be a positive integer")
+    use_fork = (
+        workers > 1 and os.name == "posix" and "fork" in mp.get_all_start_methods()
+    )
     with (
         replayable_input(input_path) as replay,
         tempfile.TemporaryDirectory(prefix="datautil-transform-") as directory,
@@ -427,39 +460,86 @@ def transform_dataset(
     ):
         resolved_format = resolve_source_format(replay, source_format)
         adapter = ADAPTERS[resolved_format]
-        input_container = container_for(
+        input_container = storage_for(
             replay, "auto", getattr(adapter, "storage_hint", None)
         )
-        output_container = container_for(
+        output_container = storage_for(
             output_path, "auto", getattr(adapter, "storage_hint", None)
         )
         read_count = written_count = 0
         dropped: Counter[int] = Counter()
         run_flags = _compute_run_rep_flags(rules)
         with output_writer(output_path, output_container) as writer:
-            for location, raw in iter_raw(replay, input_container):
-                if input_path == "-" and location.startswith(replay):
-                    location = input_path + location[len(replay) :]
-                read_count += 1
-                record = adapter.parse(raw, location)
-                if not index.add_unique(record.record_id):
-                    raise DataError(
-                        "duplicate_record_id",
-                        f"Duplicate record ID {record.record_id!r}",
-                        location,
+            if not use_fork:
+                for location, raw in iter_raw(replay, input_container):
+                    if input_path == "-" and location.startswith(replay):
+                        location = input_path + location[len(replay) :]
+                    read_count += 1
+                    record = adapter.parse(raw, location)
+                    if not index.add_unique(record.record_id):
+                        raise DataError(
+                            "duplicate_record_id",
+                            f"Duplicate record ID {record.record_id!r}",
+                            location,
+                        )
+                    transformed, drop_index = apply_rules(
+                        record, rules, _rep_flags_by_rule=run_flags
                     )
-                transformed, drop_index = apply_rules(
-                    record, rules, _rep_flags_by_rule=run_flags
-                )
-                if transformed is None:
-                    dropped[drop_index] += 1
-                    continue
-                validate_record(transformed)
-                writer.write(adapter.serialize(transformed))
-                written_count += 1
+                    if transformed is None:
+                        dropped[drop_index] += 1
+                        continue
+                    validate_record(transformed)
+                    writer.write(adapter.serialize(transformed))
+                    written_count += 1
+            else:
+                global _FORK_CLEAN_STATE
+                _FORK_CLEAN_STATE = (adapter, rules, run_flags)
+                batch_size = 128
+                max_inflight = workers * 2
+                try:
+                    ctx = mp.get_context("fork")
+                    with ctx.Pool(processes=workers) as pool:
+                        pending = []
+                        cur_batch: list[tuple[str, Any]] = []
+
+                        def _drain_one() -> None:
+                            nonlocal written_count
+                            for rec_id, loc, drop_idx, serialized in pending.pop(0).get():
+                                if not index.add_unique(rec_id):
+                                    raise DataError(
+                                        "duplicate_record_id",
+                                        f"Duplicate record ID {rec_id!r}",
+                                        loc,
+                                    )
+                                if drop_idx is not None:
+                                    dropped[drop_idx] += 1
+                                    continue
+                                writer.write(serialized)
+                                written_count += 1
+
+                        for location, raw in iter_raw(replay, input_container):
+                            if input_path == "-" and location.startswith(replay):
+                                location = input_path + location[len(replay) :]
+                            read_count += 1
+                            cur_batch.append((location, raw))
+                            if len(cur_batch) >= batch_size:
+                                pending.append(
+                                    pool.apply_async(_fork_clean_batch, (cur_batch,))
+                                )
+                                cur_batch = []
+                                if len(pending) >= max_inflight:
+                                    _drain_one()
+                        if cur_batch:
+                            pending.append(
+                                pool.apply_async(_fork_clean_batch, (cur_batch,))
+                            )
+                        while pending:
+                            _drain_one()
+                finally:
+                    _FORK_CLEAN_STATE = None
     return {
         "read_count": read_count,
         "written_count": written_count,
         "dropped_count": read_count - written_count,
-        "dropped_by_rule": {str(index): count for index, count in dropped.items()},
+        "drop_reasons": {str(index): count for index, count in dropped.items()},
     }

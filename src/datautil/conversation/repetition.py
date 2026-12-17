@@ -3,20 +3,16 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import nullcontext
 from dataclasses import dataclass
+import json
 import re
-import tempfile
 from typing import Any
 
-from datautil.common.index import DiskIndex
-from datautil.common.io import output_writer
-from datautil.common.repetition import (
+from datautil.common.repetition_metrics import (
     TextRepetitionMetrics,
     measure_text_repetition,
 )
 from datautil.conversation.model import DatasetRecord
-from datautil.conversation.reader import read_records
 
 _THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _PREFIX_LEN = 24
@@ -150,8 +146,8 @@ def inspect_conversation_repetition(
             blocks = ()
 
         thinking_text = (
-            message.thinking
-            if message.thinking
+            message.reasoning_content
+            if message.reasoning_content
             else ("\n\n".join(blocks) if blocks else "")
         )
         if thinking_text:
@@ -196,7 +192,12 @@ def inspect_conversation_repetition(
 
         if message.tool_calls:
             for call in message.tool_calls:
-                sig = (call.name, call.arguments)
+                arguments = call.arguments
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(
+                        arguments, ensure_ascii=False, sort_keys=True
+                    )
+                sig = (call.name, arguments)
                 if sig == last_tool_sig:
                     consecutive_tool_repeats += 1
                 else:
@@ -267,109 +268,3 @@ def evaluate_repetition_reasons(
     if metrics.max_repeated_tool_calls > max_repeated_tool_calls:
         reasons.append("repeated_tool_calls")
     return reasons
-
-
-def analyze_dataset_repetition(
-    input_path: str,
-    output_path: str | None = None,
-    source_format: str | None = None,
-    *,
-    max_dup_line_ratio: float = 0.30,
-    max_dup_paragraph_ratio: float = 0.30,
-    max_dup_ngram_ratio: float = 0.25,
-    max_tail_dup_ngram_ratio: float = 0.35,
-    min_compression_ratio: float = 0.20,
-    max_repeated_tool_calls: int = 2,
-    sample_limit: int = 20,
-) -> dict[str, Any]:
-    """Stream conversations and report intra-sample repetition, truncation, and template concentration."""
-    record_count = 0
-    flagged_count = 0
-    reason_counts: Counter[str] = Counter()
-    prefix_counts: Counter[str] = Counter()
-    sample_flagged: list[dict[str, Any]] = []
-
-    with (
-        tempfile.TemporaryDirectory(prefix="datautil-repetition-") as directory,
-        DiskIndex(directory) as index,
-        (
-            output_writer(output_path, "jsonl") if output_path else nullcontext(None)
-        ) as writer,
-    ):
-        for record in read_records(input_path, source_format, id_index=index):
-            record_count += 1
-            for message in record.conversation.messages:
-                if message.role == "assistant" and message.content:
-                    clean_visible = _THINK_BLOCK.sub("", message.content)
-                    prefix = " ".join(clean_visible.split())[:_PREFIX_LEN]
-                    if len(prefix) >= 12 and (
-                        prefix in prefix_counts
-                        or len(prefix_counts) < _MAX_PREFIX_TRACKED
-                    ):
-                        prefix_counts[prefix] += 1
-                    break
-
-            metrics = inspect_conversation_repetition(record)
-            reasons = evaluate_repetition_reasons(
-                metrics,
-                max_dup_line_ratio=max_dup_line_ratio,
-                max_dup_paragraph_ratio=max_dup_paragraph_ratio,
-                max_dup_ngram_ratio=max_dup_ngram_ratio,
-                max_tail_dup_ngram_ratio=max_tail_dup_ngram_ratio,
-                min_compression_ratio=min_compression_ratio,
-                max_repeated_tool_calls=max_repeated_tool_calls,
-            )
-            if not reasons:
-                continue
-
-            flagged_count += 1
-            reason_counts.update(reasons)
-            detail: dict[str, Any] = {
-                "record_id": record.record_id,
-                "location": record.source_location,
-                "reasons": reasons,
-                "max_dup_line_ratio": round(metrics.max_dup_line_ratio, 4),
-                "max_dup_paragraph_ratio": round(metrics.max_dup_paragraph_ratio, 4),
-                "max_dup_ngram_ratio": round(metrics.max_dup_ngram_ratio, 4),
-                "max_tail_dup_ngram_ratio": round(metrics.max_tail_dup_ngram_ratio, 4),
-                "min_compression_ratio": (
-                    round(metrics.min_compression_ratio, 4)
-                    if metrics.min_compression_ratio is not None
-                    else None
-                ),
-                "trailing_loop": metrics.has_trailing_loop,
-                "trailing_loop_source": metrics.trailing_loop_source,
-                "trailing_loop_repeats": metrics.trailing_loop_repeats,
-                "trailing_loop_excerpt": metrics.trailing_loop_excerpt,
-                "malformed_thinking": metrics.malformed_thinking,
-                "unclosed_code_fence": metrics.has_unclosed_code_fence,
-                "max_repeated_tool_calls": metrics.max_repeated_tool_calls,
-            }
-            if writer is not None:
-                writer.write(detail)
-            if len(sample_flagged) < sample_limit:
-                sample_flagged.append(detail)
-
-    top_prefixes = [
-        {"prefix": prefix, "count": count, "share": round(count / record_count, 4)}
-        for prefix, count in prefix_counts.most_common(10)
-        if count >= 2 and record_count
-    ]
-
-    return {
-        "record_count": record_count,
-        "flagged_count": flagged_count,
-        "flagged_rate": round(flagged_count / record_count, 4) if record_count else 0.0,
-        "reason_counts": dict(reason_counts),
-        "thresholds": {
-            "max_dup_line_ratio": max_dup_line_ratio,
-            "max_dup_paragraph_ratio": max_dup_paragraph_ratio,
-            "max_dup_ngram_ratio": max_dup_ngram_ratio,
-            "max_tail_dup_ngram_ratio": max_tail_dup_ngram_ratio,
-            "min_compression_ratio": min_compression_ratio,
-            "max_repeated_tool_calls": max_repeated_tool_calls,
-        },
-        "top_assistant_prefixes": top_prefixes,
-        "sample_flagged": sample_flagged,
-        "sample_flagged_truncated": flagged_count > len(sample_flagged),
-    }

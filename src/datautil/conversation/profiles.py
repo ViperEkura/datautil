@@ -213,7 +213,7 @@ class YamlFormatAdapter:
                 )
             messages = ([Message("system", system)] if system else []) + [
                 Message("user", prompt),
-                Message("assistant", completion, thinking=thinking),
+                Message("assistant", completion, reasoning_content=thinking),
             ]
         else:
             source_messages = get_parts(raw, parts["messages"])
@@ -262,12 +262,12 @@ class YamlFormatAdapter:
                 parsed_calls = []
                 for call in calls:
                     function = call.get("function") if isinstance(call, dict) else None
-                    if not isinstance(function, dict) or not all(
-                        isinstance(value, str)
-                        for value in (
-                            call.get("id"),
-                            function.get("name"),
-                            function.get("arguments"),
+                    if not isinstance(function, dict) or not (
+                        isinstance(call.get("id"), str)
+                        and isinstance(function.get("name"), str)
+                        and (
+                            isinstance(function.get("arguments"), str)
+                            or isinstance(function.get("arguments"), dict)
                         )
                     ):
                         raise DataError(
@@ -334,7 +334,7 @@ class YamlFormatAdapter:
         if self.layout == "pair":
             system = None
             if len(messages) == 3 and messages[0].role == "system":
-                if messages[0].thinking is not None:
+                if messages[0].reasoning_content is not None:
                     raise DataError(
                         "lossy_conversion",
                         "Pair layout cannot represent thinking on a system message",
@@ -346,7 +346,7 @@ class YamlFormatAdapter:
                 len(messages) != 2
                 or [item.role for item in messages] != ["user", "assistant"]
                 or any(item.tool_calls or item.tool_call_id for item in messages)
-                or messages[0].thinking is not None
+                or messages[0].reasoning_content is not None
             ):
                 raise DataError(
                     "lossy_conversion",
@@ -381,7 +381,7 @@ class YamlFormatAdapter:
                 path=fields["completion"],
                 copy_on_write=True,
             )
-            if messages[1].thinking is not None:
+            if messages[1].reasoning_content is not None:
                 if "thinking" not in parts:
                     raise DataError(
                         "lossy_conversion",
@@ -391,7 +391,7 @@ class YamlFormatAdapter:
                 set_parts(
                     output,
                     parts["thinking"],
-                    messages[1].thinking,
+                    messages[1].reasoning_content,
                     path=fields["thinking"],
                     copy_on_write=True,
                 )
@@ -451,7 +451,7 @@ class YamlFormatAdapter:
                             record.source_location,
                         )
                     set_parts(item, parts["name"], message.name, path=fields["name"])
-                if message.thinking is not None:
+                if message.reasoning_content is not None:
                     if "thinking" not in parts:
                         raise DataError(
                             "lossy_conversion",
@@ -461,7 +461,7 @@ class YamlFormatAdapter:
                     set_parts(
                         item,
                         parts["thinking"],
-                        message.thinking,
+                        message.reasoning_content,
                         path=fields["thinking"],
                     )
                 encoded.append(item)

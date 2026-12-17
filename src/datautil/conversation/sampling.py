@@ -9,7 +9,7 @@ from typing import Any
 
 from datautil.common.errors import DataError
 from datautil.common.index import DiskIndex
-from datautil.common.io import container_for, iter_raw, output_writer
+from datautil.common.storage import storage_for, iter_raw, output_writer
 from datautil.conversation.formats import ADAPTERS
 from datautil.conversation.model import DatasetRecord
 from datautil.conversation.reader import read_records, replayable_input, source_format
@@ -179,12 +179,12 @@ def sample_file(
         )
         seen = 0
         adapter = ADAPTERS[source]
-        input_container = container_for(
+        input_container = storage_for(
             replay, "auto", getattr(adapter, "storage_hint", None)
         )
         with output_writer(
             output,
-            container_for(output, "auto", getattr(adapter, "storage_hint", None)),
+            storage_for(output, "auto", getattr(adapter, "storage_hint", None)),
         ) as writer:
             for seen, (location, raw) in enumerate(
                 iter_raw(replay, input_container),
@@ -198,7 +198,13 @@ def sample_file(
                 raise DataError(
                     "input_changed", "Input changed between selection and output passes"
                 )
-        return {"record_count": total, "sample_count": selected_count, "seed": seed}
+        return {
+            "read_count": total,
+            "written_count": selected_count,
+            "dropped_count": total - selected_count,
+            "drop_reasons": {"unsampled": total - selected_count},
+            "seed": seed,
+        }
 
 
 def split_file(
@@ -290,11 +296,11 @@ def split_file(
                     hint = getattr(adapter, "storage_hint", None)
                     train = stack.enter_context(
                         output_writer(
-                            train_path, container_for(train_path, "auto", hint)
+                            train_path, storage_for(train_path, "auto", hint)
                         )
                     )
                     test = stack.enter_context(
-                        output_writer(test_path, container_for(test_path, "auto", hint))
+                        output_writer(test_path, storage_for(test_path, "auto", hint))
                     )
                     for position, record in enumerate(
                         read_records(
@@ -360,11 +366,11 @@ def split_file(
                     hint = getattr(adapter, "storage_hint", None)
                     train = stack.enter_context(
                         output_writer(
-                            train_path, container_for(train_path, "auto", hint)
+                            train_path, storage_for(train_path, "auto", hint)
                         )
                     )
                     test = stack.enter_context(
-                        output_writer(test_path, container_for(test_path, "auto", hint))
+                        output_writer(test_path, storage_for(test_path, "auto", hint))
                     )
                     for position, record in enumerate(
                         read_records(
@@ -392,7 +398,10 @@ def split_file(
                     "input_changed", "Input changed between selection and output passes"
                 )
             return {
-                "record_count": total,
+                "read_count": total,
+                "written_count": train_count + test_count,
+                "dropped_count": total - train_count - test_count,
+                "drop_reasons": {},
                 "train_count": train_count,
                 "test_count": test_count,
                 "seed": seed,

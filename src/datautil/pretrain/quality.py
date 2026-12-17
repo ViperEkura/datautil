@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 from datautil.common.errors import DataError
-from datautil.common.repetition import measure_text_repetition
+from datautil.common.repetition_metrics import measure_text_repetition
 from datautil.pretrain.model import DocumentRecord
 
 _REPETITION_RATIO_KEYS = {

@@ -6,6 +6,8 @@ import struct
 from typing import Callable, Dict, Iterable, Optional
 import zlib
 
+import xxhash
+
 from datasketch import MinHash
 import numpy as np
 
@@ -68,6 +70,7 @@ class MinHashEncoder:
         self._custom_hashfunc = hashfunc
         self._is_default_sha1 = hashfunc is None
         self._is_crc32 = hashfunc is zlib.crc32
+        self._is_xxh32 = hashfunc is xxhash.xxh32_intdigest
         self._cache_hashes = (
             (scheme == "affine32" and hashfunc is None)
             if cache_hashes is None
@@ -85,6 +88,12 @@ class MinHashEncoder:
         if self._is_default_sha1:
             raw = b"".join(_sha1(s.encode("utf-8")).digest()[:4] for s in strings)
             hv = np.frombuffer(raw, dtype="<u4").copy()
+        elif self._is_xxh32:
+            hv = np.fromiter(
+                map(xxhash.xxh32_intdigest, map(str.encode, strings)),
+                dtype=np.uint32,
+                count=len(strings),
+            )
         else:
             hv = np.fromiter(
                 map(zlib.crc32, map(str.encode, strings)),
@@ -232,7 +241,7 @@ class MinHashEncoder:
         if (
             "update_batch" not in self._sketch.__dict__
             and getattr(self._sketch, "_gpu_mode", "disable") == "disable"
-            and (self._is_default_sha1 or self._is_crc32)
+            and (self._is_default_sha1 or self._is_crc32 or self._is_xxh32)
         ):
             if self._scheme == "legacy":
                 return self._compute_legacy_fast(features)
