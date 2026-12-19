@@ -15,6 +15,12 @@ from datautil.common.repetition_metrics import (
 from datautil.conversation.model import DatasetRecord
 
 _THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+DEFAULT_FORBIDDEN_TOKENS: tuple[str, ...] = (
+    "<｜im▁start｜>",
+    "<｜im▁end｜>",
+    "<|im_start|>",
+    "<|im_end|>",
+)
 _PREFIX_LEN = 24
 _MAX_PREFIX_TRACKED = 50_000
 
@@ -40,6 +46,10 @@ class ConversationRepetition:
     malformed_thinking: bool
     max_repeated_tool_calls: int
     worst_source: str | None
+    user_chars: int = 0
+    thinking_to_answer_ratio: float | None = None
+    thinking_dup_ngram_ratio: float = 0.0
+    special_token_leaks: int = 0
 
 
 def _update_worst(
@@ -88,6 +98,7 @@ def inspect_conversation_repetition(
     include_compression: bool = True,
     include_trailing_loop: bool = True,
     include_code_fence: bool = True,
+    forbidden_tokens: tuple[str, ...] = DEFAULT_FORBIDDEN_TOKENS,
 ) -> ConversationRepetition:
     """Measure intra-sample repetition across assistant content, thinking, and tool calls."""
     state: dict[str, Any] = {
@@ -109,7 +120,11 @@ def inspect_conversation_repetition(
     }
     assistant_messages = 0
     assistant_chars = 0
+    visible_answer_chars = 0
     thinking_chars = 0
+    user_chars = 0
+    thinking_dup_ngram_ratio = 0.0
+    special_token_leaks = 0
     malformed_thinking = False
     max_repeated_tool_calls = 0
     last_tool_sig: tuple[str, str] | None = None
@@ -124,8 +139,15 @@ def inspect_conversation_repetition(
     )
 
     for message in record.conversation.messages:
+        if forbidden_tokens:
+            for tok in forbidden_tokens:
+                if tok and tok in message.content:
+                    special_token_leaks += message.content.count(tok)
+                if tok and message.reasoning_content and tok in message.reasoning_content:
+                    special_token_leaks += message.reasoning_content.count(tok)
         role = message.role
         if role == "user":
+            user_chars += len(message.content.strip())
             last_tool_sig = None
             consecutive_tool_repeats = 0
             continue
@@ -153,26 +175,24 @@ def inspect_conversation_repetition(
         if thinking_text:
             thinking_chars += len(thinking_text)
             if need_text_metrics:
-                _update_worst(
-                    state,
-                    measure_text_repetition(
-                        thinking_text,
-                        include_lines=include_lines,
-                        include_counts=False,
-                        include_ngrams=include_ngrams,
-                        include_tail_ngrams=include_tail_ngrams,
-                        include_top_ngram=False,
-                        include_compression=include_compression,
-                        include_trailing_loop=include_trailing_loop,
-                        include_code_fence=include_code_fence,
-                    ),
-                    "thinking",
+                think_rep = measure_text_repetition(
+                    thinking_text,
+                    include_lines=include_lines,
+                    include_counts=False,
+                    include_ngrams=include_ngrams,
+                    include_tail_ngrams=include_tail_ngrams,
+                    include_top_ngram=False,
+                    include_compression=include_compression,
+                    include_trailing_loop=include_trailing_loop,
+                    include_code_fence=include_code_fence,
                 )
+                if think_rep.duplicate_ngram_ratio > thinking_dup_ngram_ratio:
+                    thinking_dup_ngram_ratio = think_rep.duplicate_ngram_ratio
+                _update_worst(state, think_rep, "thinking")
 
+        visible_text = _THINK_BLOCK.sub("", content).strip() if blocks else content.strip()
+        visible_answer_chars += len(visible_text)
         if need_text_metrics:
-            visible_text = (
-                _THINK_BLOCK.sub("", content).strip() if blocks else content
-            )
             if visible_text:
                 _update_worst(
                     state,
@@ -229,6 +249,14 @@ def inspect_conversation_repetition(
         malformed_thinking=malformed_thinking,
         max_repeated_tool_calls=max_repeated_tool_calls,
         worst_source=state["worst_source"],
+        user_chars=user_chars,
+        thinking_to_answer_ratio=(
+            (thinking_chars / max(1, visible_answer_chars))
+            if thinking_chars > 0
+            else None
+        ),
+        thinking_dup_ngram_ratio=thinking_dup_ngram_ratio,
+        special_token_leaks=special_token_leaks,
     )
 
 

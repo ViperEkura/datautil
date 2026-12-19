@@ -193,6 +193,22 @@ class PipelineRunner:
     def run(
         self, config_path: str, on_step: Callable[[CommandResult], None] | None = None
     ) -> OperationResult:
+        try:
+            raw_cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            raw_cfg = None
+        if isinstance(raw_cfg, dict) and raw_cfg.get("mode") == "sft-recipe":
+            from datautil.conversation.recipe import run_sft_recipe
+
+            manifest = run_sft_recipe(config_path)
+            result = OperationResult()
+            if manifest.get("train_files"):
+                result.datasets["train"] = manifest["train_files"][0]
+            if manifest.get("val_files"):
+                result.datasets["val"] = manifest["val_files"][0]
+            result.reports["manifest"] = manifest["manifest_path"]
+            result.reports["audit_report"] = manifest["audit_report_path"]
+            return result
         planned_steps = self.plan(config_path)
         result = OperationResult()
         for step in planned_steps:

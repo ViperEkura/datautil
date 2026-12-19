@@ -29,11 +29,16 @@ _RATIO_FILTER_KEYS = {
     "max_dup_ngram_ratio",
     "max_tail_dup_ngram_ratio",
     "min_compression_ratio",
+    "max_thinking_dup_ngram_ratio",
+}
+_POSITIVE_FLOAT_FILTER_KEYS = {
+    "max_thinking_to_answer_ratio",
 }
 _BOOL_FILTER_KEYS = {
     "no_trailing_loop",
     "no_malformed_thinking",
     "no_unclosed_code_fence",
+    "no_special_token_leak",
 }
 _INT_FILTER_KEYS = {
     "min_messages",
@@ -43,14 +48,27 @@ _INT_FILTER_KEYS = {
     "max_assistant_chars",
     "max_thinking_chars",
     "max_repeated_tool_calls",
+    "short_prompt_max_chars",
+    "max_short_prompt_thinking_chars",
 }
 _REPETITION_FILTER_KEYS = (
     _RATIO_FILTER_KEYS
+    | _POSITIVE_FLOAT_FILTER_KEYS
     | _BOOL_FILTER_KEYS
-    | {"max_assistant_chars", "max_thinking_chars", "max_repeated_tool_calls"}
+    | {
+        "max_assistant_chars",
+        "max_thinking_chars",
+        "max_repeated_tool_calls",
+        "short_prompt_max_chars",
+        "max_short_prompt_thinking_chars",
+    }
 )
 _FILTER_KEYS = (
-    _INT_FILTER_KEYS | _RATIO_FILTER_KEYS | _BOOL_FILTER_KEYS | {"roles_all", "roles_any"}
+    _INT_FILTER_KEYS
+    | _RATIO_FILTER_KEYS
+    | _POSITIVE_FLOAT_FILTER_KEYS
+    | _BOOL_FILTER_KEYS
+    | {"roles_all", "roles_any"}
 )
 
 BUILTIN_RULE_PRESETS: dict[str, list[dict[str, Any]]] = {
@@ -81,7 +99,34 @@ BUILTIN_RULE_PRESETS: dict[str, list[dict[str, Any]]] = {
                 "max_repeated_tool_calls": 2,
             },
         },
-    ]
+    ],
+    "sft-reasoning-clean": [
+        {"op": "trim_content", "roles": ["user", "assistant"]},
+        {"op": "drop_empty_messages"},
+        {
+            "op": "keep_if",
+            "conditions": {
+                "no_trailing_loop": True,
+                "no_malformed_thinking": True,
+                "no_unclosed_code_fence": True,
+                "no_special_token_leak": True,
+            },
+        },
+        {
+            "op": "keep_if",
+            "conditions": {
+                "max_dup_line_ratio": 0.30,
+                "max_dup_paragraph_ratio": 0.30,
+                "max_dup_ngram_ratio": 0.25,
+                "max_tail_dup_ngram_ratio": 0.35,
+                "min_compression_ratio": 0.20,
+                "max_thinking_dup_ngram_ratio": 0.20,
+                "max_thinking_to_answer_ratio": 12.0,
+                "max_thinking_chars": 16000,
+                "max_repeated_tool_calls": 2,
+            },
+        },
+    ],
 }
 
 
@@ -184,6 +229,13 @@ def validate_rules(document: Any, source: str = "rules") -> list[dict[str, Any]]
                             f"{key} must be a number in [0, 1]",
                             location,
                         )
+                elif key in _POSITIVE_FLOAT_FILTER_KEYS:
+                    if type(value) not in {int, float} or value <= 0:
+                        raise DataError(
+                            "invalid_rules",
+                            f"{key} must be a positive number",
+                            location,
+                        )
                 elif key == "max_repeated_tool_calls":
                     if type(value) is not int or value < 1:
                         raise DataError(
@@ -228,7 +280,9 @@ def _repetition_flags(condition_keys: set[str]) -> dict[str, bool]:
         "include_lines": bool(
             condition_keys & {"max_dup_line_ratio", "max_dup_paragraph_ratio"}
         ),
-        "include_ngrams": "max_dup_ngram_ratio" in condition_keys,
+        "include_ngrams": bool(
+            condition_keys & {"max_dup_ngram_ratio", "max_thinking_dup_ngram_ratio"}
+        ),
         "include_tail_ngrams": "max_tail_dup_ngram_ratio" in condition_keys,
         "include_compression": "min_compression_ratio" in condition_keys,
         "include_trailing_loop": "no_trailing_loop" in condition_keys,
@@ -316,6 +370,26 @@ def _keep(
         and rep.min_compression_ratio < conditions["min_compression_ratio"]
     ):
         return False, rep
+    if conditions.get("no_special_token_leak") and rep.special_token_leaks > 0:
+        return False, rep
+    if (
+        "max_thinking_dup_ngram_ratio" in conditions
+        and rep.thinking_dup_ngram_ratio > conditions["max_thinking_dup_ngram_ratio"]
+    ):
+        return False, rep
+    if (
+        "max_thinking_to_answer_ratio" in conditions
+        and rep.thinking_to_answer_ratio is not None
+        and rep.thinking_to_answer_ratio > conditions["max_thinking_to_answer_ratio"]
+    ):
+        return False, rep
+    if "max_short_prompt_thinking_chars" in conditions:
+        short_limit = conditions.get("short_prompt_max_chars", 25)
+        if (
+            0 < rep.user_chars <= short_limit
+            and rep.thinking_chars > conditions["max_short_prompt_thinking_chars"]
+        ):
+            return False, rep
     return True, rep
 
 
