@@ -12,7 +12,9 @@ from typing import Any, Callable, Iterable
 import yaml
 
 from datautil.common.errors import DataError
+from concurrent.futures import ProcessPoolExecutor
 from datautil.common.plugins import load_plugin
+from datautil.common.progress import ProgressBar
 from datautil.common.storage import output_writer
 from datautil.conversation.audit import (
     build_summary_stats,
@@ -213,6 +215,43 @@ def _write_sharded(
     return written_paths
 
 
+
+
+def _clean_and_annotate_chunk(
+    args: tuple[
+        list[DatasetRecord],
+        list[dict[str, Any]],
+        str,
+        str,
+        str,
+        float,
+        tuple[str, ...],
+    ]
+) -> tuple[list[DatasetRecord], list[dict[str, Any]], int]:
+    chunk, rules, sname, domain, lang, priority, forbidden = args
+    kept_recs: list[DatasetRecord] = []
+    kept_meta: list[dict[str, Any]] = []
+    dropped = 0
+    for rec in chunk:
+        if rules:
+            cleaned, _ = apply_rules(rec, rules)
+            if cleaned is None:
+                dropped += 1
+                continue
+            rec = cleaned
+        meta = extract_record_metadata(
+            rec,
+            source=sname,
+            domain=domain,
+            lang=lang,
+            forbidden_tokens=forbidden,
+        )
+        meta["priority"] = priority
+        kept_recs.append(rec)
+        kept_meta.append(meta)
+    return kept_recs, kept_meta, dropped
+
+
 def run_sft_recipe(
     recipe_path: str | Path,
     *,
@@ -275,42 +314,97 @@ def run_sft_recipe(
         total_raw = 0
         clean_dropped = 0
 
-        for src in cfg["sources"]:
-            sname = str(src["name"])
-            domain = str(src.get("domain", "general"))
-            lang = str(src.get("lang", "auto"))
-            priority = float(src.get("priority", 0.0))
-            max_records = src.get("max_records")
-            fmt_hint = src.get("format")
-            if fmt_hint == "openai":
-                fmt_hint = "openai-messages"
-            rules = _build_domain_rules(clean_cfg, domain)
+        workers = max(1, int(cfg.get("workers", 1)))
+        show_progress = bool(cfg.get("progress", True))
+        num_sources = len(cfg["sources"])
+        pool = (
+            ProcessPoolExecutor(max_workers=workers)
+            if (workers > 1 and token_counter is None)
+            else None
+        )
+        try:
+            for s_idx, src in enumerate(cfg["sources"], start=1):
+                sname = str(src["name"])
+                domain = str(src.get("domain", "general"))
+                lang = str(src.get("lang", "auto"))
+                priority = float(src.get("priority", 0.0))
+                max_records = src.get("max_records")
+                fmt_hint = src.get("format")
+                if fmt_hint == "openai":
+                    fmt_hint = "openai-messages"
+                rules = _build_domain_rules(clean_cfg, domain)
+                src_paths = _expand_source_paths(_resolve_path(base_dir, str(src["path"])))
 
-            src_paths = _expand_source_paths(_resolve_path(base_dir, str(src["path"])))
-            taken = 0
-            for spath in src_paths:
-                for rec in read_records(str(spath), format_name=fmt_hint):
-                    total_raw += 1
-                    if max_records is not None and taken >= int(max_records):
-                        break
-                    if rules:
-                        cleaned, _ = apply_rules(rec, rules)
-                        if cleaned is None:
-                            clean_dropped += 1
-                            continue
-                        rec = cleaned
-                    meta = extract_record_metadata(
-                        rec,
-                        source=sname,
-                        domain=domain,
-                        lang=lang,
-                        token_counter=token_counter,
-                        forbidden_tokens=forbidden,
-                    )
-                    meta["priority"] = priority
-                    records.append(rec)
-                    metadata.append(meta)
-                    taken += 1
+                with ProgressBar(
+                    f"1/5 clean {s_idx}/{num_sources} {sname}",
+                    enabled=show_progress,
+                ) as pbar:
+                    raw_batch: list[DatasetRecord] = []
+                    pending_futures = []
+                    taken = 0
+                    chunk_size = 512
+
+                    def _flush_pending(drain_all: bool = False) -> None:
+                        nonlocal clean_dropped
+                        limit = 0 if drain_all else (workers * 2)
+                        while len(pending_futures) > limit:
+                            fut = pending_futures.pop(0)
+                            k_recs, k_meta, drp = fut.result()
+                            records.extend(k_recs)
+                            metadata.extend(k_meta)
+                            clean_dropped += drp
+                            pbar.update(len(k_recs) + drp)
+
+                    for spath in src_paths:
+                        for rec in read_records(str(spath), format_name=fmt_hint):
+                            if max_records is not None and taken >= int(max_records):
+                                break
+                            total_raw += 1
+                            taken += 1
+                            if pool is not None:
+                                raw_batch.append(rec)
+                                if len(raw_batch) >= chunk_size:
+                                    pending_futures.append(
+                                        pool.submit(
+                                            _clean_and_annotate_chunk,
+                                            (raw_batch, rules, sname, domain, lang, priority, forbidden),
+                                        )
+                                    )
+                                    raw_batch = []
+                                    _flush_pending(drain_all=False)
+                            else:
+                                if rules:
+                                    cleaned, _ = apply_rules(rec, rules)
+                                    if cleaned is None:
+                                        clean_dropped += 1
+                                        pbar.update(1)
+                                        continue
+                                    rec = cleaned
+                                meta = extract_record_metadata(
+                                    rec,
+                                    source=sname,
+                                    domain=domain,
+                                    lang=lang,
+                                    token_counter=token_counter,
+                                    forbidden_tokens=forbidden,
+                                )
+                                meta["priority"] = priority
+                                records.append(rec)
+                                metadata.append(meta)
+                                pbar.update(1)
+                    if pool is not None:
+                        if raw_batch:
+                            pending_futures.append(
+                                pool.submit(
+                                    _clean_and_annotate_chunk,
+                                    (raw_batch, rules, sname, domain, lang, priority, forbidden),
+                                )
+                            )
+                            raw_batch = []
+                        _flush_pending(drain_all=True)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
 
         scorer_cfg = annotate_cfg.get("scorer") or {}
         scorer_backend = scorer_cfg.get("backend", "heuristic")
@@ -330,15 +424,19 @@ def run_sft_recipe(
                 meta_row["quality_score"] = float(sc)
 
         policy = validate_dedup_policy(dedup_cfg, "dedup")
-        dedup_res = run_dedup_policy(
-            records,
-            metadata,
-            policy,
-            embedding_backend=embedding_backend,
-        )
+        with ProgressBar("2/5 dedup", total=len(records), enabled=show_progress) as dpbar:
+            dedup_res = run_dedup_policy(
+                records,
+                metadata,
+                policy,
+                embedding_backend=embedding_backend,
+            )
+            dpbar.update(len(records), note=f"kept={dedup_res.total_kept:,}")
         active = dedup_res.kept_indices
 
-        decontam_hits_set = _decontam_indices(records, active, decontam_cfg, base_dir)
+        with ProgressBar("3/5 decontam", total=len(active), enabled=show_progress) as dcpbar:
+            decontam_hits_set = _decontam_indices(records, active, decontam_cfg, base_dir)
+            dcpbar.update(len(active), note=f"hits={len(decontam_hits_set):,}")
         if decontam_hits_set:
             active = [i for i in active if i not in decontam_hits_set]
 
@@ -420,9 +518,11 @@ def run_sft_recipe(
     exp_fmt = str(export_cfg.get("format", "parquet"))
     num_shards = int(export_cfg.get("num_shards", 1))
     data_dir = out_dir / "data"
-    train_files = _write_sharded(
-        train_rows, data_dir, prefix="train", fmt=exp_fmt, num_shards=num_shards
-    )
+    with ProgressBar("5/5 export", total=len(train_rows), enabled=bool(cfg.get("progress", True))) as epbar:
+        train_files = _write_sharded(
+            train_rows, data_dir, prefix="train", fmt=exp_fmt, num_shards=num_shards
+        )
+        epbar.update(len(train_rows), note=f"shards={len(train_files)}")
     val_files = (
         _write_sharded(val_rows, data_dir, prefix="val", fmt=exp_fmt, num_shards=1)
         if val_rows

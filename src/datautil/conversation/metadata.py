@@ -99,9 +99,14 @@ def extract_record_metadata(
     lang: str = "auto",
     token_counter: Callable[[str], int] | None = None,
     forbidden_tokens: tuple[str, ...] = DEFAULT_FORBIDDEN_TOKENS,
+    cached_rep: ConversationRepetition | None = None,
 ) -> dict[str, Any]:
     """Extract a structured sidecar metadata row for a single conversation."""
-    rep = inspect_conversation_repetition(record, forbidden_tokens=forbidden_tokens)
+    rep = (
+        cached_rep
+        if cached_rep is not None
+        else inspect_conversation_repetition(record, forbidden_tokens=forbidden_tokens)
+    )
     has_tool_calls = any(bool(m.tool_calls) for m in record.conversation.messages)
     resolved_lang = lang
     if not resolved_lang or resolved_lang == "auto":
