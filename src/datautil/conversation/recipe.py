@@ -188,6 +188,38 @@ def _serialize_record(
     return row
 
 
+def _normalize_parquet_row(item: dict[str, Any]) -> dict[str, Any]:
+    """Ensure homogeneous Arrow-safe column types across heterogeneous sources."""
+    out: dict[str, Any] = {}
+    for k, v in item.items():
+        if k == "id" and v is not None:
+            out[k] = str(v)
+        elif k == "tools" and v is not None and not isinstance(v, str):
+            out[k] = json.dumps(v, ensure_ascii=False)
+        elif k == "messages" and isinstance(v, list):
+            norm_msgs = []
+            for m in v:
+                if not isinstance(m, dict):
+                    continue
+                nm = {
+                    "role": str(m.get("role", "")),
+                    "content": str(m.get("content", "") or ""),
+                    "reasoning_content": str(m["reasoning_content"]) if m.get("reasoning_content") else None,
+                    "tool_calls": (
+                        json.dumps(m["tool_calls"], ensure_ascii=False)
+                        if m.get("tool_calls") and not isinstance(m["tool_calls"], str)
+                        else (m.get("tool_calls") or None)
+                    ),
+                    "tool_call_id": str(m["tool_call_id"]) if m.get("tool_call_id") is not None else None,
+                    "name": str(m["name"]) if m.get("name") is not None else None,
+                }
+                norm_msgs.append(nm)
+            out[k] = norm_msgs
+        else:
+            out[k] = v
+    return out
+
+
 def _write_sharded(
     rows: list[dict[str, Any]],
     out_dir: Path,
@@ -210,7 +242,7 @@ def _write_sharded(
         fpath = out_dir / fname
         with output_writer(str(fpath)) as writer:
             for item in chunk:
-                writer.write(item)
+                writer.write(_normalize_parquet_row(item) if fmt == "parquet" else item)
         written_paths.append(str(fpath))
     return written_paths
 
@@ -298,11 +330,8 @@ def run_sft_recipe(
         and cache_meta_path.exists()
         and cache_stats_path.exists()
     ):
-        cached_records = [
-            json.loads(line)
-            for line in cache_records_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        with cache_records_path.open("r", encoding="utf-8", newline="\n") as fh:
+            cached_records = [json.loads(line) for line in fh if line.strip()]
         pool_meta = read_metadata_parquet(cache_meta_path)
         upstream_stats = json.loads(cache_stats_path.read_text(encoding="utf-8"))
         # Re-hydrate records only for export
