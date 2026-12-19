@@ -12,6 +12,7 @@ import numpy as np
 import yaml
 
 from datautil.common.errors import DataError
+from datautil.common.plugins import load_plugin
 from datautil.common.minhash import MinHashEncoder
 from datautil.conversation.dedup_resolve import resolve_clusters, validate_resolver
 from datautil.conversation.model import DatasetRecord
@@ -88,6 +89,7 @@ def validate_dedup_policy(raw: Any, source: str = "dedup") -> dict[str, Any]:
         elif stype == "semantic":
             parsed["threshold"] = float(stage.get("threshold", 0.92))
             parsed["backend"] = str(stage.get("backend", "bge-m3"))
+            parsed["backend_options"] = dict(stage.get("backend_options") or {})
             parsed["cluster_cap"] = stage.get("cluster_cap")
         stages.append(parsed)
 
@@ -323,10 +325,17 @@ def run_dedup_policy(
                 max_keep=stage["cluster_cap"],
             )
         elif stype == "semantic":
+            backend = embedding_backend
+            if backend is None:
+                backend = load_plugin(
+                    "embedding",
+                    stage["backend"],
+                    **stage.get("backend_options", {}),
+                )
             clusters = _run_semantic_clusters(
                 projected,
                 threshold=stage["threshold"],
-                embedding_backend=embedding_backend,
+                embedding_backend=backend,
             )
             stage_dropped = resolve_clusters(
                 clusters,
@@ -340,7 +349,7 @@ def run_dedup_policy(
                 dense_clusters = _run_semantic_clusters(
                     rem,
                     threshold=float(cc.get("density_threshold", 0.84)),
-                    embedding_backend=embedding_backend,
+                    embedding_backend=backend,
                 )
                 stage_dropped |= resolve_clusters(
                     dense_clusters,

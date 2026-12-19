@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterable
 import yaml
 
 from datautil.common.errors import DataError
+from datautil.common.plugins import load_plugin
 from datautil.common.storage import output_writer
 from datautil.conversation.audit import (
     build_summary_stats,
@@ -312,9 +313,21 @@ def run_sft_recipe(
                     taken += 1
 
         scorer_cfg = annotate_cfg.get("scorer") or {}
-        if scorer_cfg.get("backend") == "external_parquet" and scorer_cfg.get("external_path"):
+        scorer_backend = scorer_cfg.get("backend", "heuristic")
+        if scorer_backend == "external_parquet" and scorer_cfg.get("external_path"):
             ext_p = _resolve_path(base_dir, str(scorer_cfg["external_path"]))
             metadata = merge_external_scores(metadata, ext_p)
+        elif scorer_backend not in {"heuristic", "external_parquet", None, ""}:
+            scorer_opts = dict(scorer_cfg.get("options") or {})
+            plugin = load_plugin("scorer", str(scorer_backend), **scorer_opts)
+            scores = plugin.score_batch(records, metadata)
+            if len(scores) != len(metadata):
+                raise DataError(
+                    "invalid_plugin_output",
+                    f"Scorer plugin {scorer_backend!r} returned {len(scores)} scores for {len(metadata)} records",
+                )
+            for meta_row, sc in zip(metadata, scores):
+                meta_row["quality_score"] = float(sc)
 
         policy = validate_dedup_policy(dedup_cfg, "dedup")
         dedup_res = run_dedup_policy(
