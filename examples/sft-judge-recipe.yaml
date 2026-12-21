@@ -29,6 +29,8 @@ annotate:
       # Model & OpenAI-compatible HTTP endpoint (uses openai SDK; API key optional when unconfigured)
       model: Qwen/Qwen2.5-72B-Instruct
       base_url: http://localhost:8000/v1
+      # Output mode: text (default) | json (response_format) | tool (OpenAI function calling)
+      output_mode: tool
       workers: 16
       timeout: 60
       max_retries: 3

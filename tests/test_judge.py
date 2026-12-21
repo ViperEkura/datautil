@@ -18,6 +18,7 @@ from datautil.common.errors import DataError
 from datautil.common.plugins import list_plugins, load_plugin
 from datautil.conversation.judge import (
     OpenAIJudgeScorer,
+    build_judge_tool_schema,
     normalize_score,
     parse_judge_response,
 )
@@ -39,10 +40,14 @@ def _make_record(rid: str, user: str, assistant: str, thinking: str | None = Non
     )
 
 
-def _mock_completion(text: str) -> SimpleNamespace:
+def _mock_completion(text: str | None = None, tool_calls: list | None = None) -> SimpleNamespace:
     return SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=text))]
+        choices=[SimpleNamespace(message=SimpleNamespace(content=text, tool_calls=tool_calls))]
     )
+
+
+def _mock_tool_call(name: str, arguments: str) -> SimpleNamespace:
+    return SimpleNamespace(function=SimpleNamespace(name=name, arguments=arguments))
 
 
 class FakeOpenAIClient:
@@ -56,6 +61,8 @@ class FakeOpenAIClient:
         result = self._responder(kwargs)
         if isinstance(result, Exception):
             raise result
+        if isinstance(result, SimpleNamespace):
+            return result
         return _mock_completion(result)
 
     def close(self) -> None:
@@ -373,6 +380,78 @@ class OpenAIJudgeScorerTests(DatautilTestCase):
         self.assertIn("## Scorer Summary", audit_md)
         self.assertIn("judge-test-model", audit_md)
 
+    def test_tool_calling_output_mode_single_and_criteria(self):
+        single_schema = build_judge_tool_schema(scale_min=1, scale_max=5)
+        self.assertEqual(single_schema["type"], "function")
+        self.assertEqual(single_schema["function"]["name"], "submit_judge_score")
+        self.assertIn("score", single_schema["function"]["parameters"]["properties"])
+
+        crit_schema = build_judge_tool_schema(
+            tool_name="grade_sample",
+            scale_min=1,
+            scale_max=10,
+            criteria={"accuracy": (0.6, "Correct"), "clarity": (0.4, "Clear")},
+        )
+        self.assertEqual(crit_schema["function"]["name"], "grade_sample")
+        scores_prop = crit_schema["function"]["parameters"]["properties"]["scores"]
+        self.assertEqual(sorted(scores_prop["required"]), ["accuracy", "clarity"])
+        self.assertEqual(scores_prop["properties"]["accuracy"]["maximum"], 10)
+
+        records = [
+            _make_record("t1", "Explain quicksort", "Quicksort partitions around a pivot in O(n log n) average time."),
+            _make_record("t2", "Explain mergesort", "Mergesort divides and merges sorted halves in O(n log n) time."),
+        ]
+
+        def responder(body):
+            self.assertIn("tools", body)
+            self.assertEqual(
+                body["tool_choice"],
+                {"type": "function", "function": {"name": "grade_sample"}},
+            )
+            self.assertNotIn("response_format", body)
+            txt = body["messages"][1]["content"]
+            if "quicksort" in txt:
+                return _mock_completion(
+                    text=None,
+                    tool_calls=[
+                        _mock_tool_call(
+                            "grade_sample",
+                            '{"scores": {"accuracy": 9, "clarity": 9}, "reason": "Great"}',
+                        )
+                    ],
+                )
+            # Server ignoring tool_choice and replying in content still parses cleanly
+            return _mock_completion(
+                text='{"scores": {"accuracy": 7, "clarity": 5}, "reason": "Fallback content"}',
+                tool_calls=[],
+            )
+
+        client = FakeOpenAIClient(responder)
+        scorer = OpenAIJudgeScorer(
+            model="judge-tool-v1",
+            output_mode="tool",
+            tool_name="grade_sample",
+            scale_min=1,
+            scale_max=10,
+            criteria={"accuracy": 0.5, "clarity": 0.5},
+            workers=1,
+            progress=False,
+            client=client,
+        )
+        self.assertIn("grade_sample", scorer.system_prompt)
+        scores = scorer.score_batch(records)
+        # t1: avg=9 on [1,10] -> 8/9 = 0.8889; t2: avg=6 on [1,10] -> 5/9 = 0.5556
+        self.assertAlmostEqual(scores[0], 0.8889, places=4)
+        self.assertAlmostEqual(scores[1], 0.5556, places=4)
+        self.assertEqual(scorer.last_stats["output_mode"], "tool")
+        self.assertEqual(scorer.last_results[0].reason, "Great")
+        self.assertEqual(scorer.last_results[1].reason, "Fallback content")
+
+        with self.assertRaises(DataError) as ctx:
+            OpenAIJudgeScorer(model="m", output_mode="invalid", client=client)
+        self.assertEqual(ctx.exception.code, "invalid_judge_config")
+
 
 if __name__ == "__main__":
     unittest.main()
+
