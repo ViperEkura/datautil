@@ -16,6 +16,10 @@ semantic = ["sentence-transformers>=3.0", "torch>=2.1"]
 [project.scripts]
 datautil = "datautil.cli:main"
 
+[project.entry-points."datautil.scorer"]
+openai-judge = "datautil.conversation.judge:OpenAIJudgeScorer"
+llm-judge = "datautil.conversation.judge:OpenAIJudgeScorer"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

@@ -451,11 +451,22 @@ def run_sft_recipe(
 
         scorer_cfg = annotate_cfg.get("scorer") or {}
         scorer_backend = scorer_cfg.get("backend", "heuristic")
+        scorer_stats: dict[str, Any] | None = None
         if scorer_backend == "external_parquet" and scorer_cfg.get("external_path"):
             ext_p = _resolve_path(base_dir, str(scorer_cfg["external_path"]))
             metadata = merge_external_scores(metadata, ext_p)
         elif scorer_backend not in {"heuristic", "external_parquet", None, ""}:
             scorer_opts = dict(scorer_cfg.get("options") or {})
+            for path_key in ("cache_path", "details_path", "prompt_file"):
+                val = scorer_opts.get(path_key)
+                if val is False:
+                    scorer_opts[path_key] = None
+                elif isinstance(val, str) and val.strip():
+                    scorer_opts[path_key] = str(_resolve_path(base_dir, val))
+            if str(scorer_backend) in {"openai-judge", "llm-judge"}:
+                if "cache_path" not in scorer_opts and use_resume:
+                    scorer_opts["cache_path"] = str(cache_dir / "judge_cache.jsonl")
+                scorer_opts.setdefault("progress", show_progress)
             plugin = load_plugin("scorer", str(scorer_backend), **scorer_opts)
             scores = plugin.score_batch(records, metadata)
             if len(scores) != len(metadata):
@@ -465,6 +476,9 @@ def run_sft_recipe(
                 )
             for meta_row, sc in zip(metadata, scores):
                 meta_row["quality_score"] = float(sc)
+            plugin_stats = getattr(plugin, "last_stats", None)
+            if isinstance(plugin_stats, dict) and plugin_stats:
+                scorer_stats = dict(plugin_stats)
 
         records, metadata, length_clip_dropped, length_clip_report = apply_length_clip(
             records, metadata, clean_cfg.get("length_clip")
@@ -518,6 +532,8 @@ def run_sft_recipe(
             "decontam_hits": len(decontam_hits_set),
             "pool_size": len(pool_meta),
         }
+        if scorer_stats is not None:
+            upstream_stats["scorer_stats"] = scorer_stats
         cache_stats_path.write_text(
             json.dumps(upstream_stats, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -607,6 +623,8 @@ def run_sft_recipe(
         "val_files": val_files,
         "violations": violations,
     }
+    if upstream_stats.get("scorer_stats"):
+        manifest["scorer_stats"] = upstream_stats["scorer_stats"]
 
     manifest_path = (
         _resolve_path(base_dir, str(contract_cfg["manifest"]))
