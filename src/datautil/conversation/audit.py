@@ -88,9 +88,31 @@ def render_audit_markdown(manifest: dict[str, Any]) -> str:
         f"- **Selected tokens**: `{manifest['summary']['total_tokens']:,}`",
         f"- **Thinking token share**: `{manifest['summary']['thinking_token_ratio']:.2%}`",
         f"- **Decontamination drops**: `{manifest.get('decontam_hits', 0):,}`",
+        f"- **Invalid records dropped**: `{manifest.get('invalid_drops', 0):,}`",
+        f"- **Length-clip drops**: `{manifest.get('length_clip_dropped', 0):,}`",
         f"- **Contract status**: `{'PASS' if not manifest.get('violations') else 'FAIL'}`",
         "",
     ]
+    if manifest.get("invalid_drop_reasons"):
+        lines.append("## Invalid Record Drops by Reason")
+        lines.append("| Reason | Dropped |")
+        lines.append("|---|---:|")
+        for code, count in sorted(manifest["invalid_drop_reasons"].items()):
+            lines.append(f"| `{code}` | {count:,} |")
+        lines.append("")
+
+    if manifest.get("length_clip_report"):
+        lines.append("## Length Outlier Clipping")
+        lines.append("| Field | Group | Method | Mean +/- Std | Bounds | Kept | Dropped |")
+        lines.append("|---|---|---|---:|---|---:|---:|")
+        for row in manifest["length_clip_report"]:
+            lines.append(
+                f"| `{row['field']}` | `{row['group']}` | `{row['method']}` | "
+                f"{row['mean']:.1f} +/- {row['std']:.1f} | `[{row['lo']}, {row['hi']}]` | "
+                f"{row['kept']:,} | {row['dropped']:,} |"
+            )
+        lines.append("")
+
     if manifest.get("dedup_drops"):
         lines.append("## Deduplication Drops by Stage")
         lines.append("| Stage | Dropped |")

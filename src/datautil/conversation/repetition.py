@@ -15,6 +15,9 @@ from datautil.common.repetition_metrics import (
 from datautil.conversation.model import DatasetRecord
 
 _THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+_CODE_FENCE_BLOCK = re.compile(r"```.*?```", re.DOTALL)
+_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+_WORD_TOKEN = re.compile(r"[a-z0-9_]+")
 DEFAULT_FORBIDDEN_TOKENS: tuple[str, ...] = (
     "<｜im▁start｜>",
     "<｜im▁end｜>",
@@ -50,6 +53,8 @@ class ConversationRepetition:
     thinking_to_answer_ratio: float | None = None
     thinking_dup_ngram_ratio: float = 0.0
     special_token_leaks: int = 0
+    think_answer_overlap: float = 0.0
+    think_answer_overlap_nocode: float = 0.0
 
 
 def _update_worst(
@@ -89,6 +94,41 @@ def _update_worst(
         current["has_unclosed_code_fence"] = True
 
 
+
+
+def _extract_overlap_ngrams(text: str, *, is_cjk: bool) -> set[Any]:
+    if is_cjk:
+        compact = re.sub(r"\s+", "", text)
+        if len(compact) < 10:
+            return set()
+        return {compact[i : i + 10] for i in range(0, len(compact) - 9, 2)}
+    tokens = _WORD_TOKEN.findall(text.lower())
+    if len(tokens) < 6:
+        return set()
+    return {tuple(tokens[i : i + 6]) for i in range(len(tokens) - 5)}
+
+
+def compute_think_answer_overlap(
+    thinking: str,
+    answer: str,
+    *,
+    strip_code_blocks: bool = False,
+) -> float:
+    """Compute containment n-gram overlap between thinking and visible answer text."""
+    if not thinking or not answer:
+        return 0.0
+    t_text = _CODE_FENCE_BLOCK.sub("", thinking) if strip_code_blocks else thinking
+    a_text = _CODE_FENCE_BLOCK.sub("", answer) if strip_code_blocks else answer
+    sample = (t_text[:600] + a_text[:600])
+    cjk_count = len(_CJK_CHAR.findall(sample))
+    is_cjk = cjk_count >= 6 and (cjk_count / max(1, len(sample))) >= 0.12
+    g_t = _extract_overlap_ngrams(t_text, is_cjk=is_cjk)
+    g_a = _extract_overlap_ngrams(a_text, is_cjk=is_cjk)
+    if not g_t or not g_a:
+        return 0.0
+    return len(g_t & g_a) / min(len(g_t), len(g_a))
+
+
 def inspect_conversation_repetition(
     record: DatasetRecord,
     *,
@@ -98,6 +138,7 @@ def inspect_conversation_repetition(
     include_compression: bool = True,
     include_trailing_loop: bool = True,
     include_code_fence: bool = True,
+    include_think_answer_overlap: bool = False,
     forbidden_tokens: tuple[str, ...] = DEFAULT_FORBIDDEN_TOKENS,
 ) -> ConversationRepetition:
     """Measure intra-sample repetition across assistant content, thinking, and tool calls."""
@@ -125,6 +166,8 @@ def inspect_conversation_repetition(
     user_chars = 0
     thinking_dup_ngram_ratio = 0.0
     special_token_leaks = 0
+    think_answer_overlap = 0.0
+    think_answer_overlap_nocode = 0.0
     malformed_thinking = False
     max_repeated_tool_calls = 0
     last_tool_sig: tuple[str, str] | None = None
@@ -192,6 +235,13 @@ def inspect_conversation_repetition(
 
         visible_text = _THINK_BLOCK.sub("", content).strip() if blocks else content.strip()
         visible_answer_chars += len(visible_text)
+        if include_think_answer_overlap and thinking_text and visible_text:
+            ov = compute_think_answer_overlap(thinking_text, visible_text, strip_code_blocks=False)
+            if ov > think_answer_overlap:
+                think_answer_overlap = ov
+            ov_nc = compute_think_answer_overlap(thinking_text, visible_text, strip_code_blocks=True)
+            if ov_nc > think_answer_overlap_nocode:
+                think_answer_overlap_nocode = ov_nc
         if need_text_metrics:
             if visible_text:
                 _update_worst(
@@ -257,6 +307,8 @@ def inspect_conversation_repetition(
         ),
         thinking_dup_ngram_ratio=thinking_dup_ngram_ratio,
         special_token_leaks=special_token_leaks,
+        think_answer_overlap=think_answer_overlap,
+        think_answer_overlap_nocode=think_answer_overlap_nocode,
     )
 
 

@@ -32,6 +32,7 @@ from datautil.conversation.dedup_policy import (
     validate_dedup_policy,
 )
 from datautil.conversation.formats import ADAPTERS
+from datautil.conversation.length_clip import apply_length_clip
 from datautil.conversation.metadata import (
     extract_record_metadata,
     merge_external_scores,
@@ -104,6 +105,8 @@ def _build_domain_rules(clean_cfg: dict[str, Any], domain: str) -> list[dict[str
             )
         )
     return rules
+
+
 
 
 def _decontam_indices(
@@ -305,6 +308,9 @@ def run_sft_recipe(
     tok_cfg = cfg.get("tokenizer") or {}
     forbidden = tuple(tok_cfg.get("forbidden_raw_tokens") or DEFAULT_FORBIDDEN_TOKENS)
 
+    default_on_invalid = str(cfg.get("on_invalid", "raise"))
+    if default_on_invalid not in {"raise", "drop"}:
+        raise DataError("invalid_sft_recipe", f"Unsupported on_invalid {default_on_invalid!r}; expected 'raise' or 'drop'")
     clean_cfg = cfg.get("clean") or {}
     dedup_cfg = cfg.get("dedup") or {"resolver": "first", "stages": []}
     decontam_cfg = cfg.get("decontam") or {}
@@ -318,6 +324,7 @@ def run_sft_recipe(
             "decontam": decontam_cfg,
             "annotate": annotate_cfg,
             "forbidden": forbidden,
+            "on_invalid": default_on_invalid,
         }
     )
     cache_records_path = cache_dir / f"pool_{upstream_fp}.jsonl"
@@ -342,6 +349,7 @@ def run_sft_recipe(
         metadata: list[dict[str, Any]] = []
         total_raw = 0
         clean_dropped = 0
+        invalid_counts: dict[str, int] = {}
 
         workers = max(1, int(cfg.get("workers", 1)))
         show_progress = bool(cfg.get("progress", True))
@@ -384,8 +392,14 @@ def run_sft_recipe(
                             clean_dropped += drp
                             pbar.update(len(k_recs) + drp)
 
+                    src_on_invalid = str(src.get("on_invalid", default_on_invalid))
                     for spath in src_paths:
-                        for rec in read_records(str(spath), format_name=fmt_hint):
+                        for rec in read_records(
+                            str(spath),
+                            format_name=fmt_hint,
+                            on_invalid=src_on_invalid,
+                            invalid_counts=invalid_counts,
+                        ):
                             if max_records is not None and taken >= int(max_records):
                                 break
                             total_raw += 1
@@ -452,6 +466,10 @@ def run_sft_recipe(
             for meta_row, sc in zip(metadata, scores):
                 meta_row["quality_score"] = float(sc)
 
+        records, metadata, length_clip_dropped, length_clip_report = apply_length_clip(
+            records, metadata, clean_cfg.get("length_clip")
+        )
+
         policy = validate_dedup_policy(dedup_cfg, "dedup")
         with ProgressBar("2/5 dedup", total=len(records), enabled=show_progress) as dpbar:
             dedup_res = run_dedup_policy(
@@ -491,7 +509,11 @@ def run_sft_recipe(
 
         upstream_stats = {
             "total_raw": total_raw,
+            "invalid_drops": sum(invalid_counts.values()),
+            "invalid_drop_reasons": dict(sorted(invalid_counts.items())),
             "clean_dropped": clean_dropped,
+            "length_clip_dropped": length_clip_dropped,
+            "length_clip_report": length_clip_report,
             "dedup_drops": dedup_res.dropped_by_stage,
             "decontam_hits": len(decontam_hits_set),
             "pool_size": len(pool_meta),
@@ -571,7 +593,12 @@ def run_sft_recipe(
         "run_name": run_name,
         "reused_upstream_cache": reused_cache,
         "total_raw": upstream_stats["total_raw"],
+        "invalid_drops": upstream_stats.get("invalid_drops", 0),
+        "invalid_drop_reasons": upstream_stats.get("invalid_drop_reasons", {}),
         "clean_dropped": upstream_stats["clean_dropped"],
+        "length_clip_dropped": upstream_stats.get("length_clip_dropped", 0),
+        "length_clip_report": upstream_stats.get("length_clip_report", []),
+
         "dedup_drops": upstream_stats["dedup_drops"],
         "decontam_hits": upstream_stats["decontam_hits"],
         "summary": build_summary_stats(selected_meta),

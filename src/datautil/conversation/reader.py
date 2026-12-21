@@ -21,7 +21,14 @@ def read_records(
     id_index: Any = None,
     check_duplicate_ids: bool = True,
     location_alias: str | None = None,
+    on_invalid: str = "raise",
+    invalid_counts: dict[str, int] | None = None,
 ) -> Iterable[DatasetRecord]:
+    if on_invalid not in {"raise", "drop"}:
+        raise DataError(
+            "invalid_config",
+            f"Unsupported on_invalid policy {on_invalid!r}; expected 'raise' or 'drop'",
+        )
     selected = format_name
     seen_ids: set[str] = set()
     if selected and selected not in ADAPTERS:
@@ -30,43 +37,57 @@ def read_records(
         container = storage_for(
             path, "auto", getattr(ADAPTERS[selected], "storage_hint", None)
         )
-    for location, raw in iter_raw(path, container):
+    raw_errors = "yield" if on_invalid == "drop" else "raise"
+    for location, raw in iter_raw(path, container, errors=raw_errors):
+        if isinstance(raw, DataError):
+            if on_invalid == "drop":
+                if invalid_counts is not None:
+                    invalid_counts[raw.code] = invalid_counts.get(raw.code, 0) + 1
+                continue
+            raise raw
         if location_alias is not None and location.startswith(path):
             location = location_alias + location[len(path) :]
-        if selected is None:
-            choices = detect_record(raw)
-            if len(choices) != 1:
-                raise DataError(
-                    "ambiguous_format",
-                    f"Expected one matching format, found {choices}",
-                    location,
+        try:
+            if selected is None:
+                choices = detect_record(raw)
+                if len(choices) != 1:
+                    raise DataError(
+                        "ambiguous_format",
+                        f"Expected one matching format, found {choices}",
+                        location,
+                    )
+                selected = choices[0]
+            record = ADAPTERS[selected].parse(raw, location)
+            if record.source_format != selected:
+                record = DatasetRecord(
+                    record.record_id,
+                    record.conversation,
+                    record.source_location,
+                    record.metadata,
+                    selected,
                 )
-            selected = choices[0]
-        record = ADAPTERS[selected].parse(raw, location)
-        if record.source_format != selected:
-            record = DatasetRecord(
-                record.record_id,
-                record.conversation,
-                record.source_location,
-                record.metadata,
-                selected,
-            )
-        validate_record(record)
-        if check_duplicate_ids:
-            if id_index is None:
-                if record.record_id in seen_ids:
+            validate_record(record)
+            if check_duplicate_ids:
+                if id_index is None:
+                    if record.record_id in seen_ids:
+                        raise DataError(
+                            "duplicate_record_id",
+                            f"Duplicate record ID {record.record_id!r}",
+                            location,
+                        )
+                    seen_ids.add(record.record_id)
+                elif not id_index.add_unique(record.record_id):
                     raise DataError(
                         "duplicate_record_id",
                         f"Duplicate record ID {record.record_id!r}",
                         location,
                     )
-                seen_ids.add(record.record_id)
-            elif not id_index.add_unique(record.record_id):
-                raise DataError(
-                    "duplicate_record_id",
-                    f"Duplicate record ID {record.record_id!r}",
-                    location,
-                )
+        except DataError as exc:
+            if on_invalid == "drop":
+                if invalid_counts is not None:
+                    invalid_counts[exc.code] = invalid_counts.get(exc.code, 0) + 1
+                continue
+            raise
         yield record
 
 

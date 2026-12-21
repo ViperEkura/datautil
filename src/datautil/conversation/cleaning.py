@@ -16,6 +16,8 @@ from datautil.common.index import DiskIndex
 from datautil.common.storage import storage_for, iter_raw, output_writer
 from datautil.conversation.formats import ADAPTERS, validate_record
 from datautil.conversation.model import Conversation, DatasetRecord, Message
+from datautil.conversation.repetition import compute_think_answer_overlap
+from datautil.conversation.text import project_record_text, resolve_fields
 from datautil.conversation.reader import (
     replayable_input,
     source_format as resolve_source_format,
@@ -30,6 +32,7 @@ _RATIO_FILTER_KEYS = {
     "max_tail_dup_ngram_ratio",
     "min_compression_ratio",
     "max_thinking_dup_ngram_ratio",
+    "max_think_answer_overlap",
 }
 _POSITIVE_FLOAT_FILTER_KEYS = {
     "max_thinking_to_answer_ratio",
@@ -39,6 +42,7 @@ _BOOL_FILTER_KEYS = {
     "no_malformed_thinking",
     "no_unclosed_code_fence",
     "no_special_token_leak",
+    "strip_code_blocks",
 }
 _INT_FILTER_KEYS = {
     "min_messages",
@@ -61,6 +65,7 @@ _REPETITION_FILTER_KEYS = (
         "max_repeated_tool_calls",
         "short_prompt_max_chars",
         "max_short_prompt_thinking_chars",
+        "field_overlap",
     }
 )
 _FILTER_KEYS = (
@@ -68,7 +73,7 @@ _FILTER_KEYS = (
     | _RATIO_FILTER_KEYS
     | _POSITIVE_FLOAT_FILTER_KEYS
     | _BOOL_FILTER_KEYS
-    | {"roles_all", "roles_any"}
+    | {"roles_all", "roles_any", "field_overlap"}
 )
 
 BUILTIN_RULE_PRESETS: dict[str, list[dict[str, Any]]] = {
@@ -201,6 +206,25 @@ def validate_rules(document: Any, source: str = "rules") -> list[dict[str, Any]]
                     "invalid_rules", "keep_if needs supported conditions", location
                 )
             for key, value in conditions.items():
+                if key == "field_overlap":
+                    specs = value if isinstance(value, list) else [value]
+                    if not specs or any(not isinstance(s, dict) for s in specs):
+                        raise DataError(
+                            "invalid_rules",
+                            "field_overlap must be a mapping or nonempty list of mappings",
+                            location,
+                        )
+                    for s in specs:
+                        resolve_fields(fields=s.get("left_fields"))
+                        resolve_fields(fields=s.get("right_fields"))
+                        max_ov = s.get("max_overlap")
+                        if not isinstance(max_ov, (int, float)) or isinstance(max_ov, bool) or not 0.0 <= float(max_ov) <= 1.0:
+                            raise DataError(
+                                "invalid_rules",
+                                "field_overlap.max_overlap must be a float between 0 and 1",
+                                location,
+                            )
+                    continue
                 if key in {"roles_all", "roles_any"}:
                     if (
                         not isinstance(value, list)
@@ -287,6 +311,7 @@ def _repetition_flags(condition_keys: set[str]) -> dict[str, bool]:
         "include_compression": "min_compression_ratio" in condition_keys,
         "include_trailing_loop": "no_trailing_loop" in condition_keys,
         "include_code_fence": "no_unclosed_code_fence" in condition_keys,
+        "include_think_answer_overlap": "max_think_answer_overlap" in condition_keys,
     }
 
 
@@ -377,6 +402,33 @@ def _keep(
         and rep.thinking_dup_ngram_ratio > conditions["max_thinking_dup_ngram_ratio"]
     ):
         return False, rep
+    if "field_overlap" in conditions:
+        ov_specs = (
+            conditions["field_overlap"]
+            if isinstance(conditions["field_overlap"], list)
+            else [conditions["field_overlap"]]
+        )
+        for s in ov_specs:
+            l_fields = resolve_fields(fields=s["left_fields"])
+            r_fields = resolve_fields(fields=s["right_fields"])
+            left_txt = project_record_text(record, fields=l_fields)
+            right_txt = project_record_text(record, fields=r_fields)
+            if left_txt and right_txt:
+                ov_val = compute_think_answer_overlap(
+                    left_txt,
+                    right_txt,
+                    strip_code_blocks=bool(s.get("strip_code_blocks", False)),
+                )
+                if ov_val > float(s["max_overlap"]):
+                    return False, rep
+    if "max_think_answer_overlap" in conditions:
+        overlap = (
+            rep.think_answer_overlap_nocode
+            if conditions.get("strip_code_blocks")
+            else rep.think_answer_overlap
+        )
+        if overlap > conditions["max_think_answer_overlap"]:
+            return False, rep
     if (
         "max_thinking_to_answer_ratio" in conditions
         and rep.thinking_to_answer_ratio is not None
