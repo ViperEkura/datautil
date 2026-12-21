@@ -20,8 +20,6 @@ from datautil.conversation._judge_helpers import (
     DEFAULT_CRITERIA_PROMPT,
     DEFAULT_JUDGE_FIELDS,
     DEFAULT_SINGLE_SCORE_PROMPT,
-    DEFAULT_TOOL_CRITERIA_PROMPT,
-    DEFAULT_TOOL_SINGLE_PROMPT,
     DETAILS_PARQUET_SCHEMA,
     JudgeResult,
     build_judge_tool_schema,
@@ -35,18 +33,13 @@ from datautil.conversation._judge_helpers import (
 from datautil.conversation.model import DatasetRecord
 from datautil.conversation.text import project_record_text, resolve_fields
 
-VALID_OUTPUT_MODES: frozenset[str] = frozenset({"text", "json", "tool"})
-
 __all__ = [
     "DEFAULT_CRITERIA_PROMPT",
     "DEFAULT_JUDGE_FIELDS",
     "DEFAULT_SINGLE_SCORE_PROMPT",
-    "DEFAULT_TOOL_CRITERIA_PROMPT",
-    "DEFAULT_TOOL_SINGLE_PROMPT",
     "DETAILS_PARQUET_SCHEMA",
     "JudgeResult",
     "OpenAIJudgeScorer",
-    "VALID_OUTPUT_MODES",
     "build_judge_tool_schema",
     "normalize_score",
     "parse_judge_response",
@@ -54,10 +47,8 @@ __all__ = [
 
 
 class OpenAIJudgeScorer:
-    """LLM-as-a-Judge scorer calling an OpenAI-compatible ``/chat/completions`` API.
+    """LLM-as-a-Judge scorer using OpenAI ``/chat/completions`` function calling (``tools``).
 
-    Supports ``output_mode`` of ``text`` (default), ``json`` (``response_format``),
-    and ``tool`` (OpenAI function calling via ``tools`` + ``tool_choice``).
     Registered as built-in ``scorer`` plugins ``openai-judge`` and ``llm-judge``.
     """
 
@@ -79,8 +70,6 @@ class OpenAIJudgeScorer:
         include_metadata: bool = True,
         temperature: float = 0.0,
         max_tokens: int = 256,
-        output_mode: str | None = None,
-        json_mode: bool = False,
         tool_name: str = "submit_judge_score",
         tool_description: str | None = None,
         extra_body: dict[str, Any] | None = None,
@@ -125,16 +114,6 @@ class OpenAIJudgeScorer:
         else:
             self._api_key = None
 
-        resolved_mode = (
-            str(output_mode).strip().lower()
-            if output_mode is not None
-            else ("json" if json_mode else "text")
-        )
-        if resolved_mode not in VALID_OUTPUT_MODES:
-            raise DataError(
-                "invalid_judge_config",
-                f"output_mode must be one of {sorted(VALID_OUTPUT_MODES)}, got {resolved_mode!r}",
-            )
         if not isinstance(tool_name, str) or not tool_name.strip():
             raise DataError("invalid_judge_config", "tool_name must be a nonempty string")
         if scale_max <= scale_min:
@@ -148,8 +127,6 @@ class OpenAIJudgeScorer:
         if fallback_score is not None and not (0.0 <= float(fallback_score) <= 1.0):
             raise DataError("invalid_judge_config", "fallback_score must be in [0.0, 1.0]")
 
-        self.output_mode = resolved_mode
-        self.json_mode = resolved_mode == "json"
         self.tool_name = tool_name.strip()
         self.tool_description = str(tool_description).strip() if tool_description else None
         self.scale_min = float(scale_min)
@@ -175,16 +152,12 @@ class OpenAIJudgeScorer:
         self.blend_heuristic_weight = float(blend_heuristic_weight)
         self.progress = bool(progress)
 
-        self.tool_schema: dict[str, Any] | None = (
-            build_judge_tool_schema(
-                tool_name=self.tool_name,
-                tool_description=self.tool_description,
-                scale_min=self.scale_min,
-                scale_max=self.scale_max,
-                criteria=self.criteria or None,
-            )
-            if self.output_mode == "tool"
-            else None
+        self.tool_schema: dict[str, Any] = build_judge_tool_schema(
+            tool_name=self.tool_name,
+            tool_description=self.tool_description,
+            scale_min=self.scale_min,
+            scale_max=self.scale_max,
+            criteria=self.criteria or None,
         )
 
         if prompt and prompt_file:
@@ -218,38 +191,21 @@ class OpenAIJudgeScorer:
         self.last_stats: dict[str, Any] = {}
 
     def _build_default_prompt(self) -> str:
-        if self.output_mode == "tool":
-            if not self.criteria:
-                return DEFAULT_TOOL_SINGLE_PROMPT.format(
-                    tool_name=self.tool_name,
-                    scale_min=self.scale_min,
-                    scale_max=self.scale_max,
-                )
-            lines = [
-                f"- {name} (weight {weight:g})" + (f": {desc}" if desc else "")
-                for name, (weight, desc) in self.criteria.items()
-            ]
-            return DEFAULT_TOOL_CRITERIA_PROMPT.format(
+        if not self.criteria:
+            return DEFAULT_SINGLE_SCORE_PROMPT.format(
                 tool_name=self.tool_name,
                 scale_min=self.scale_min,
                 scale_max=self.scale_max,
-                criteria_block="\n".join(lines),
             )
-        if not self.criteria:
-            return DEFAULT_SINGLE_SCORE_PROMPT.format(
-                scale_min=self.scale_min,
-                scale_max=self.scale_max,
-            )
-        lines = []
-        keys = []
-        for name, (weight, desc) in self.criteria.items():
-            lines.append(f"- {name} (weight {weight:g})" + (f": {desc}" if desc else ""))
-            keys.append(f'"{name}": <number>')
+        lines = [
+            f"- {name} (weight {weight:g})" + (f": {desc}" if desc else "")
+            for name, (weight, desc) in self.criteria.items()
+        ]
         return DEFAULT_CRITERIA_PROMPT.format(
+            tool_name=self.tool_name,
             scale_min=self.scale_min,
             scale_max=self.scale_max,
             criteria_block="\n".join(lines),
-            criteria_json_keys=", ".join(keys),
         )
 
     def _render_input(self, record: DatasetRecord, meta: dict[str, Any] | None) -> str:
@@ -298,15 +254,12 @@ class OpenAIJudgeScorer:
                 {"role": "system", "content": self.system_prompt},
                 {"role": "user", "content": rendered},
             ],
-        }
-        if self.output_mode == "json":
-            body["response_format"] = {"type": "json_object"}
-        elif self.output_mode == "tool" and self.tool_schema is not None:
-            body["tools"] = [self.tool_schema]
-            body["tool_choice"] = {
+            "tools": [self.tool_schema],
+            "tool_choice": {
                 "type": "function",
                 "function": {"name": self.tool_name},
-            }
+            },
+        }
         if self.extra_body:
             body["extra_body"] = self.extra_body
 
@@ -315,9 +268,7 @@ class OpenAIJudgeScorer:
             try:
                 response = client.chat.completions.create(**body)
                 message = response.choices[0].message
-                payload: str | None = None
-                if self.output_mode == "tool":
-                    payload = extract_tool_call_payload(message, self.tool_name)
+                payload = extract_tool_call_payload(message, self.tool_name)
                 if not payload:
                     payload = (
                         message.get("content")
@@ -517,7 +468,6 @@ class OpenAIJudgeScorer:
         self.last_results = final_results
         self.last_stats = {
             "model": self.model,
-            "output_mode": self.output_mode,
             "total": total,
             "scored": scored_fresh,
             "cached": cached_hits,

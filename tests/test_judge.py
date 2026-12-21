@@ -184,14 +184,17 @@ class OpenAIJudgeScorerTests(DatautilTestCase):
             workers=3,
             cache_path=str(cache_path),
             details_path=str(details_parquet),
-            json_mode=True,
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             progress=False,
             client=client,
         )
         scores = scorer.score_batch(records, meta)
         self.assertEqual(len(client.calls), 3)
-        self.assertEqual(client.calls[0]["response_format"], {"type": "json_object"})
+        self.assertEqual(
+            client.calls[0]["tool_choice"],
+            {"type": "function", "function": {"name": "submit_judge_score"}},
+        )
+        self.assertEqual(client.calls[0]["tools"][0]["function"]["name"], "submit_judge_score")
         self.assertEqual(
             client.calls[0]["extra_body"],
             {"chat_template_kwargs": {"enable_thinking": False}},
@@ -429,7 +432,6 @@ class OpenAIJudgeScorerTests(DatautilTestCase):
         client = FakeOpenAIClient(responder)
         scorer = OpenAIJudgeScorer(
             model="judge-tool-v1",
-            output_mode="tool",
             tool_name="grade_sample",
             scale_min=1,
             scale_max=10,
@@ -443,12 +445,11 @@ class OpenAIJudgeScorerTests(DatautilTestCase):
         # t1: avg=9 on [1,10] -> 8/9 = 0.8889; t2: avg=6 on [1,10] -> 5/9 = 0.5556
         self.assertAlmostEqual(scores[0], 0.8889, places=4)
         self.assertAlmostEqual(scores[1], 0.5556, places=4)
-        self.assertEqual(scorer.last_stats["output_mode"], "tool")
         self.assertEqual(scorer.last_results[0].reason, "Great")
         self.assertEqual(scorer.last_results[1].reason, "Fallback content")
 
         with self.assertRaises(DataError) as ctx:
-            OpenAIJudgeScorer(model="m", output_mode="invalid", client=client)
+            OpenAIJudgeScorer(model="m", tool_name="  ", client=client)
         self.assertEqual(ctx.exception.code, "invalid_judge_config")
 
 
