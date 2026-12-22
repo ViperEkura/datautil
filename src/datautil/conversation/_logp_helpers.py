@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import hashlib
+import importlib
+import importlib.util
 import json
 import math
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -200,6 +203,92 @@ def transform_logp_score(
     return round(max(0.0, min(1.0, score)), 4)
 
 
+def load_score_transform(
+    spec: str | Callable[[dict[str, Any]], float] | None,
+    *,
+    default_name: str,
+) -> tuple[str | None, Callable[[dict[str, Any]], float] | None]:
+    """Resolve ``score_transform`` into ``(builtin_name, custom_callable)``.
+
+    Accepts a built-in preset name, a Python callable, a standalone plugin script
+    path (``path/to/script.py`` or ``path/to/script.py:func``), or a dotted import
+    path (``package.module:func``).
+    """
+    if spec is None:
+        return default_name, None
+    if callable(spec):
+        return None, spec
+    if not isinstance(spec, str) or not spec.strip():
+        raise DataError("invalid_logp_config", "score_transform must be a preset name, script/module spec, or callable")
+    raw = spec.strip()
+    lower = raw.lower()
+    if lower in VALID_SCORE_TRANSFORMS:
+        return lower, None
+
+    if ".py:" in raw or raw.endswith(".py"):
+        if ".py:" in raw:
+            file_part, _, attr = raw.rpartition(":")
+        else:
+            file_part, attr = raw, "score"
+        script_path = Path(file_part.strip())
+        if not script_path.is_file():
+            raise DataError("invalid_logp_config", f"Score transform script not found: {script_path}")
+        if not attr.strip():
+            raise DataError("invalid_logp_config", f"Missing function name in score_transform {raw!r}")
+        mod_id = "_datautil_score_plugin_" + hashlib.sha256(str(script_path.resolve()).encode("utf-8")).hexdigest()[:12]
+        mod_spec = importlib.util.spec_from_file_location(mod_id, script_path)
+        if mod_spec is None or mod_spec.loader is None:
+            raise DataError("invalid_logp_config", f"Could not load score transform script: {script_path}")
+        mod = importlib.util.module_from_spec(mod_spec)
+        try:
+            mod_spec.loader.exec_module(mod)
+        except Exception as exc:
+            raise DataError("invalid_logp_config", f"Error importing {script_path}: {exc}") from exc
+        target: Any = mod
+        for part in attr.strip().split("."):
+            if not hasattr(target, part):
+                raise DataError("invalid_logp_config", f"Attribute {attr!r} not found in {script_path}")
+            target = getattr(target, part)
+        if not callable(target):
+            raise DataError("invalid_logp_config", f"{raw!r} is not callable")
+        return None, target
+
+    if ":" in raw:
+        module_name, _, attr = raw.partition(":")
+        if not module_name or not attr:
+            raise DataError("invalid_logp_config", f"Invalid dotted score_transform {raw!r}; expected 'module:func'")
+        try:
+            mod = importlib.import_module(module_name)
+        except ImportError as exc:
+            raise DataError("invalid_logp_config", f"Could not import {module_name!r}: {exc}") from exc
+        target = mod
+        for part in attr.split("."):
+            if not hasattr(target, part):
+                raise DataError("invalid_logp_config", f"Attribute {attr!r} not found in {module_name!r}")
+            target = getattr(target, part)
+        if not callable(target):
+            raise DataError("invalid_logp_config", f"{raw!r} is not callable")
+        return None, target
+
+    raise DataError(
+        "invalid_logp_config",
+        f"score_transform must be one of {sorted(VALID_SCORE_TRANSFORMS)}, a 'script.py[:func]' path, or 'module:func', got {raw!r}",
+    )
+
+
+def invoke_custom_transform(fn: Callable[[dict[str, Any]], float], metrics: dict[str, Any]) -> float:
+    """Invoke a user-defined score transform callable and validate its [0.0, 1.0] output."""
+    try:
+        val = fn(metrics)
+    except DataError:
+        raise
+    except Exception as exc:
+        raise DataError("score_transform_error", f"Custom score_transform failed: {exc}") from exc
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+        raise DataError("score_transform_error", f"Custom score_transform must return a finite float, got {val!r}")
+    return round(max(0.0, min(1.0, float(val))), 4)
+
+
 def write_logp_details(results: Sequence[LogpResult], path: Path) -> None:
     """Export per-record logp/NLL/PPL/IFD metrics to Zstd Parquet or JSONL."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -225,3 +314,61 @@ def write_logp_details(results: Sequence[LogpResult], path: Path) -> None:
         with path.open("w", encoding="utf-8", newline="\n") as fh:
             for r in results:
                 fh.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
+
+
+def load_logp_cache(cache_path: Path | None) -> dict[str, dict[str, Any]]:
+    """Load valid cached logp records keyed by cache_key."""
+    if cache_path is None or not cache_path.exists():
+        return {}
+    loaded: dict[str, dict[str, Any]] = {}
+    with cache_path.open("r", encoding="utf-8", newline="\n") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("cache_key"), str)
+                and isinstance(item.get("mean_nll"), (int, float))
+                and not item.get("error")
+            ):
+                loaded[item["cache_key"]] = item
+    return loaded
+
+
+def build_score_metrics(
+    *,
+    record_id: str,
+    mode: str,
+    token_count: int,
+    total_logp: float | None,
+    total_nll: float | None,
+    mean_nll: float,
+    ppl: float,
+    uncond_ppl: float | None,
+    ifd: float | None,
+    meta: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Assemble the metrics dictionary passed to custom score_transform plugins."""
+    heur = float(meta.get("quality_score", 0.5)) if meta else 0.5
+    return {
+        "record_id": record_id,
+        "mode": mode,
+        "token_count": token_count,
+        "total_logp": total_logp,
+        "total_nll": total_nll,
+        "mean_nll": mean_nll,
+        "ppl": ppl,
+        "uncond_ppl": uncond_ppl,
+        "ifd": ifd,
+        "heuristic_score": heur,
+        "domain": str(meta.get("domain", "")) if meta else "",
+        "lang": str(meta.get("lang", "")) if meta else "",
+        "source": str(meta.get("source", "")) if meta else "",
+        "meta": dict(meta) if meta else {},
+    }
+

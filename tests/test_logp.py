@@ -425,6 +425,157 @@ class OpenAILogpScorerTests(DatautilTestCase):
         self.assertIn("## Scorer Summary", audit_md)
         self.assertIn("Mean PPL", audit_md)
 
+    def test_custom_score_transform_plugin_script_dotted_and_callable(self):
+        plugin_dir = self.root / "plugins"
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        script = plugin_dir / "my_score.py"
+        script.write_text(
+            "def score(m):\n"
+            "    return 0.91 if m['domain'] == 'math' and m['ppl'] < 10 else 0.11\n"
+            "\n"
+            "def prefer_high_nll(m):\n"
+            "    return min(1.0, m['mean_nll'] / 4.0)\n",
+            encoding="utf-8",
+        )
+
+        recs = [
+            _make_record("m1", "Solve x+1=2", "x equals one clearly"),
+            _make_record("g1", "Say hi", "hello world there"),
+        ]
+        meta = [
+            {"record_id": "m1", "domain": "math", "lang": "en", "quality_score": 0.5},
+            {"record_id": "g1", "domain": "chat", "lang": "en", "quality_score": 0.5},
+        ]
+
+        def responder(body):
+            prompts = body["prompt"] if isinstance(body["prompt"], list) else [body["prompt"]]
+            return SimpleNamespace(
+                choices=[
+                    _char_level_choice(p, per_token_lp=(-0.5 if "Solve" in p else -2.0), index=i)
+                    for i, p in enumerate(prompts)
+                ]
+            )
+
+        cache_path = self.root / "custom_cache.jsonl"
+        client1 = FakeCompletionsClient(responder)
+        # 1) Standalone script path defaulting to `score` function
+        scorer1 = OpenAILogpScorer(
+            model="small-lm",
+            score_transform=str(script),
+            cache_path=str(cache_path),
+            progress=False,
+            client=client1,
+        )
+        scores1 = scorer1.score_batch(recs, meta)
+        self.assertEqual(scores1, [0.91, 0.11])
+        self.assertEqual(len(client1.calls), 1)
+
+        # 2) Swap to a different function in script -> 0 new API calls (reuses raw logp cache!)
+        client2 = FakeCompletionsClient(responder)
+        scorer2 = OpenAILogpScorer(
+            model="small-lm",
+            score_transform=f"{script}:prefer_high_nll",
+            cache_path=str(cache_path),
+            progress=False,
+            client=client2,
+        )
+        scores2 = scorer2.score_batch(recs, meta)
+        self.assertEqual(len(client2.calls), 0)
+        self.assertAlmostEqual(scores2[0], 0.5 / 4.0, places=4)
+        self.assertAlmostEqual(scores2[1], 2.0 / 4.0, places=4)
+
+        # 3) Direct Python callable & dotted module path
+        scorer3 = OpenAILogpScorer(
+            model="small-lm",
+            score_transform=lambda m: 0.77 if m["token_count"] > 0 else 0.0,
+            cache_path=str(cache_path),
+            progress=False,
+            client=FakeCompletionsClient(responder),
+        )
+        self.assertEqual(scorer3.score_batch(recs, meta), [0.77, 0.77])
+
+        scorer4 = OpenAILogpScorer(
+            model="small-lm",
+            score_transform="test_logp:dotted_custom_rule",
+            cache_path=str(cache_path),
+            progress=False,
+            client=FakeCompletionsClient(responder),
+        )
+        self.assertEqual(scorer4.score_batch(recs, meta), [0.88, 0.22])
+
+        # 4) Relative .py script path in sft-recipe YAML resolves against recipe directory
+        raw = self.root / "recipe_raw.jsonl"
+        write_jsonl(
+            raw,
+            [
+                {
+                    "id": "a",
+                    "messages": [
+                        {"role": "user", "content": "Same prompt for plugin test"},
+                        {"role": "assistant", "content": "low nll answer"},
+                    ],
+                },
+                {
+                    "id": "b",
+                    "messages": [
+                        {"role": "user", "content": "Same prompt for plugin test"},
+                        {"role": "assistant", "content": "high nll answer"},
+                    ],
+                },
+            ],
+        )
+        recipe_path = self.root / "plugin_recipe.yaml"
+        recipe_path.write_text(
+            yaml.safe_dump(
+                {
+                    "version": 1,
+                    "mode": "sft-recipe",
+                    "output_dir": "plugin_out",
+                    "progress": False,
+                    "sources": [{"name": "s", "path": "recipe_raw.jsonl", "format": "openai", "domain": "qa", "lang": "en"}],
+                    "annotate": {
+                        "scorer": {
+                            "backend": "openai-logp",
+                            "options": {
+                                "model": "small-lm",
+                                "base_url": "http://localhost:8000/v1",
+                                "score_transform": "plugins/my_score.py:prefer_high_nll",
+                            },
+                        }
+                    },
+                    "dedup": {"resolver": "quality_score", "stages": [{"name": "u", "type": "exact", "fields": ["user"]}]},
+                    "export": {"format": "jsonl", "num_shards": 1},
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+
+        def recipe_resp(body):
+            prompts = body["prompt"] if isinstance(body["prompt"], list) else [body["prompt"]]
+            return SimpleNamespace(
+                choices=[
+                    _char_level_choice(p, per_token_lp=(-3.0 if "high nll" in p else -0.4), index=i)
+                    for i, p in enumerate(prompts)
+                ]
+            )
+
+        with patch("datautil.conversation.logp.OpenAI", return_value=FakeCompletionsClient(recipe_resp)):
+            manifest = run_sft_recipe(recipe_path)
+        self.assertEqual(manifest["summary"]["total_records"], 1)
+        out_txt = (self.root / "plugin_out" / "data" / "train.jsonl").read_text(encoding="utf-8")
+        self.assertIn("high nll answer", out_txt)
+
+        # Missing script raises invalid_logp_config
+        with self.assertRaises(DataError) as ctx:
+            OpenAILogpScorer(model="small-lm", score_transform=str(plugin_dir / "missing.py"), client=client1)
+        self.assertEqual(ctx.exception.code, "invalid_logp_config")
+
+
+def dotted_custom_rule(metrics: dict) -> float:
+    return 0.88 if metrics["domain"] == "math" else 0.22
+
 
 if __name__ == "__main__":
     unittest.main()
+

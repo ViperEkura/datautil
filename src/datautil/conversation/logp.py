@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from openai import APIError, OpenAI
 
@@ -24,8 +24,12 @@ from datautil.conversation._logp_helpers import (
     VALID_LOGP_MODES,
     VALID_SCORE_TRANSFORMS,
     LogpResult,
+    build_score_metrics,
     compute_ppl,
     extract_choice_logprobs,
+    invoke_custom_transform,
+    load_logp_cache,
+    load_score_transform,
     split_sliding_windows,
     summarize_logprobs,
     transform_logp_score,
@@ -45,6 +49,7 @@ __all__ = [
     "VALID_SCORE_TRANSFORMS",
     "compute_ppl",
     "extract_choice_logprobs",
+    "load_score_transform",
     "split_sliding_windows",
     "summarize_logprobs",
     "transform_logp_score",
@@ -70,7 +75,7 @@ class OpenAILogpScorer:
         api_key: str | None = None,
         api_key_env: str | None = None,
         mode: str = "sequence",
-        score_transform: str | None = None,
+        score_transform: str | Callable[[dict[str, Any]], float] | None = None,
         target_ppl: float = 10.0,
         max_ppl: float | None = None,
         max_ifd: float = 1.0,
@@ -117,36 +122,20 @@ class OpenAILogpScorer:
                 if not resolved_key:
                     raise DataError("missing_api_key", f"Environment variable {self.api_key_env} is not set")
             else:
-                resolved_key = (
-                    os.environ.get("DATAUTIL_API_KEY")
-                    or os.environ.get("OPENAI_API_KEY")
-                    or "EMPTY"
-                )
+                resolved_key = os.environ.get("DATAUTIL_API_KEY") or os.environ.get("OPENAI_API_KEY") or "EMPTY"
             self._api_key: str | None = resolved_key
         else:
             self._api_key = None
 
         resolved_mode = str(mode).strip().lower()
         if resolved_mode not in VALID_LOGP_MODES:
-            raise DataError(
-                "invalid_logp_config",
-                f"mode must be one of {sorted(VALID_LOGP_MODES)}, got {mode!r}",
-            )
-        resolved_transform = (
-            str(score_transform).strip().lower()
-            if score_transform is not None
-            else ("ifd" if resolved_mode == "ifd" else "low_ppl")
+            raise DataError("invalid_logp_config", f"mode must be one of {sorted(VALID_LOGP_MODES)}, got {mode!r}")
+        builtin_transform, custom_transform = load_score_transform(
+            score_transform,
+            default_name="ifd" if resolved_mode == "ifd" else "low_ppl",
         )
-        if resolved_transform not in VALID_SCORE_TRANSFORMS:
-            raise DataError(
-                "invalid_logp_config",
-                f"score_transform must be one of {sorted(VALID_SCORE_TRANSFORMS)}, got {score_transform!r}",
-            )
         if batch_size < 1 or workers < 1 or max_retries < 0 or retry_backoff < 0:
-            raise DataError(
-                "invalid_logp_config",
-                "batch_size and workers must be >= 1; max_retries and retry_backoff >= 0",
-            )
+            raise DataError("invalid_logp_config", "batch_size/workers must be >= 1; max_retries/retry_backoff >= 0")
         if max_tokens not in {0, 1}:
             raise DataError("invalid_logp_config", "max_tokens must be 0 or 1 for echo logp scoring")
         if on_error not in {"fallback", "raise"}:
@@ -155,13 +144,12 @@ class OpenAILogpScorer:
             raise DataError("invalid_logp_config", "blend_heuristic_weight must be in [0.0, 1.0)")
         if fallback_score is not None and not (0.0 <= float(fallback_score) <= 1.0):
             raise DataError("invalid_logp_config", "fallback_score must be in [0.0, 1.0]")
-        if window_chars is not None and int(window_chars) <= 0:
-            raise DataError("invalid_logp_config", "window_chars must be positive")
-        if stride_chars is not None and int(stride_chars) <= 0:
-            raise DataError("invalid_logp_config", "stride_chars must be positive")
+        if (window_chars is not None and int(window_chars) <= 0) or (stride_chars is not None and int(stride_chars) <= 0):
+            raise DataError("invalid_logp_config", "window_chars and stride_chars must be positive")
 
         self.mode = resolved_mode
-        self.score_transform = resolved_transform
+        self.score_transform = builtin_transform or "custom"
+        self._custom_transform = custom_transform
         self.target_ppl = float(target_ppl)
         self.max_ppl = float(max_ppl) if max_ppl is not None else None
         self.max_ifd = float(max_ifd)
@@ -251,26 +239,7 @@ class OpenAILogpScorer:
         return hashlib.sha256(blob).hexdigest()
 
     def _load_cache(self) -> dict[str, dict[str, Any]]:
-        if self.cache_path is None or not self.cache_path.exists():
-            return {}
-        loaded: dict[str, dict[str, Any]] = {}
-        with self.cache_path.open("r", encoding="utf-8", newline="\n") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if (
-                    isinstance(item, dict)
-                    and isinstance(item.get("cache_key"), str)
-                    and isinstance(item.get("mean_nll"), (int, float))
-                    and not item.get("error")
-                ):
-                    loaded[item["cache_key"]] = item
-        return loaded
+        return load_logp_cache(self.cache_path)
 
     def _call_completions(
         self, client: Any, prompts: list[str], location: str = ""
@@ -360,23 +329,43 @@ class OpenAILogpScorer:
     def _finalize_score(
         self,
         *,
+        record_id: str,
+        token_count: int,
+        total_logp: float | None,
+        total_nll: float | None,
         mean_nll: float,
         ppl: float,
+        uncond_ppl: float | None,
         ifd: float | None,
         meta: dict[str, Any] | None,
     ) -> float:
-        base = transform_logp_score(
-            mean_nll=mean_nll,
-            ppl=ppl,
-            ifd=ifd,
-            score_transform=self.score_transform,
-            target_ppl=self.target_ppl,
-            max_ppl=self.max_ppl,
-            max_ifd=self.max_ifd,
-        )
+        heur = float(meta.get("quality_score", 0.5)) if meta else 0.5
+        if self._custom_transform is not None:
+            metrics = build_score_metrics(
+                record_id=record_id,
+                mode=self.mode,
+                token_count=token_count,
+                total_logp=total_logp,
+                total_nll=total_nll,
+                mean_nll=mean_nll,
+                ppl=ppl,
+                uncond_ppl=uncond_ppl,
+                ifd=ifd,
+                meta=meta,
+            )
+            base = invoke_custom_transform(self._custom_transform, metrics)
+        else:
+            base = transform_logp_score(
+                mean_nll=mean_nll,
+                ppl=ppl,
+                ifd=ifd,
+                score_transform=self.score_transform,
+                target_ppl=self.target_ppl,
+                max_ppl=self.max_ppl,
+                max_ifd=self.max_ifd,
+            )
         if self.blend_heuristic_weight <= 0.0:
             return base
-        heur = float(meta.get("quality_score", 0.5)) if meta else 0.5
         blended = (1.0 - self.blend_heuristic_weight) * base + self.blend_heuristic_weight * heur
         return round(max(0.0, min(1.0, blended)), 4)
 
@@ -396,7 +385,17 @@ class OpenAILogpScorer:
         total_nll = -total_logp
         mean_nll = total_nll / token_count
         ppl = compute_ppl(mean_nll)
-        qscore = self._finalize_score(mean_nll=mean_nll, ppl=ppl, ifd=ifd, meta=meta)
+        qscore = self._finalize_score(
+            record_id=record_id,
+            token_count=token_count,
+            total_logp=total_logp,
+            total_nll=total_nll,
+            mean_nll=mean_nll,
+            ppl=ppl,
+            uncond_ppl=uncond_ppl,
+            ifd=ifd,
+            meta=meta,
+        )
         return LogpResult(
             record_id=record_id,
             quality_score=qscore,
@@ -421,14 +420,8 @@ class OpenAILogpScorer:
         if total == 0:
             self.last_results = []
             self.last_stats = {
-                "model": self.model,
-                "mode": self.mode,
-                "total": 0,
-                "scored": 0,
-                "cached": 0,
-                "errors": 0,
-                "mean_score": 0.0,
-                "mean_ppl": 0.0,
+                "model": self.model, "mode": self.mode, "total": 0,
+                "scored": 0, "cached": 0, "errors": 0, "mean_score": 0.0, "mean_ppl": 0.0,
             }
             if self.details_path is not None:
                 write_logp_details([], self.details_path)
@@ -443,24 +436,21 @@ class OpenAILogpScorer:
             ckey = self._cache_key(primary, prefix)
             hit = cache.get(ckey)
             if hit is not None:
+                tok_n = int(hit.get("token_count", 0))
+                t_lp = float(hit["total_logp"]) if hit.get("total_logp") is not None else None
+                t_nll = float(hit["total_nll"]) if hit.get("total_nll") is not None else None
                 mean_nll = float(hit["mean_nll"])
                 ppl = float(hit.get("ppl", compute_ppl(mean_nll)))
                 uncond_ppl = float(hit["uncond_ppl"]) if hit.get("uncond_ppl") is not None else None
                 ifd = float(hit["ifd"]) if hit.get("ifd") is not None else None
-                qscore = self._finalize_score(mean_nll=mean_nll, ppl=ppl, ifd=ifd, meta=meta)
+                qscore = self._finalize_score(
+                    record_id=rid, token_count=tok_n, total_logp=t_lp, total_nll=t_nll,
+                    mean_nll=mean_nll, ppl=ppl, uncond_ppl=uncond_ppl, ifd=ifd, meta=meta,
+                )
                 results[idx] = LogpResult(
-                    record_id=rid,
-                    quality_score=qscore,
-                    token_count=int(hit.get("token_count", 0)),
-                    total_logp=float(hit["total_logp"]) if hit.get("total_logp") is not None else None,
-                    total_nll=float(hit["total_nll"]) if hit.get("total_nll") is not None else None,
-                    mean_nll=mean_nll,
-                    ppl=ppl,
-                    uncond_ppl=uncond_ppl,
-                    ifd=ifd,
-                    model=self.model,
-                    mode=self.mode,
-                    cached=True,
+                    record_id=rid, quality_score=qscore, token_count=tok_n,
+                    total_logp=t_lp, total_nll=t_nll, mean_nll=mean_nll, ppl=ppl,
+                    uncond_ppl=uncond_ppl, ifd=ifd, model=self.model, mode=self.mode, cached=True,
                 )
                 cached_hits += 1
             else:
