@@ -571,6 +571,122 @@ class OpenAILogpScorerTests(DatautilTestCase):
             OpenAILogpScorer(model="small-lm", score_plugin=str(plugin_dir / "missing.py"), client=client1)
         self.assertEqual(ctx.exception.code, "invalid_logp_config")
 
+    def test_batched_conditional_ifd_inflight_dedup_and_cache_error_handling(self):
+        # Built-in score_plugin entries are discoverable via unified registry
+        self.assertTrue({"low_ppl", "high_ppl", "band_ppl", "ifd"}.issubset(set(list_plugins("score_plugin"))))
+
+        recs = [
+            _make_record("r1", "Q one", "Answer one clear"),
+            _make_record("r2", "Q two", "Answer two clear"),
+            _make_record("r3", "Q three", "Answer three clear"),
+        ]
+
+        def batch_responder(body):
+            prompts = body["prompt"] if isinstance(body["prompt"], list) else [body["prompt"]]
+            return SimpleNamespace(
+                choices=[
+                    _char_level_choice(p, per_token_lp=(-1.0 if "Q " in p else -2.0), index=i)
+                    for i, p in enumerate(prompts)
+                ]
+            )
+
+        # Conditional mode batches all 3 records into 1 API call
+        c_client = FakeCompletionsClient(batch_responder)
+        cond_sc = OpenAILogpScorer(
+            model="small-lm", mode="conditional", batch_size=4, workers=1, progress=False, client=c_client
+        )
+        cond_scores = cond_sc.score_batch(recs)
+        self.assertEqual(len(c_client.calls), 1)
+        self.assertEqual(len(cond_scores), 3)
+        self.assertAlmostEqual(cond_scores[0], 0.5, places=4)
+
+        # IFD mode batches all 3 records into 2 API calls (full batch + response batch)
+        i_client = FakeCompletionsClient(batch_responder)
+        ifd_sc = OpenAILogpScorer(
+            model="small-lm", mode="ifd", batch_size=4, workers=1, progress=False, client=i_client
+        )
+        ifd_scores = ifd_sc.score_batch(recs)
+        self.assertEqual(len(i_client.calls), 2)
+        expected_ifd = math.exp(1.0) / math.exp(2.0)
+        for sc in ifd_scores:
+            self.assertAlmostEqual(sc, expected_ifd, places=3)
+
+        # In-flight deduplication: 2 identical records with different domain metadata trigger only 1 prompt
+        dup_recs = [
+            _make_record("d1", "Same Q", "Same answer text"),
+            _make_record("d2", "Same Q", "Same answer text"),
+            _make_record("d3", "Other Q", "Other answer text"),
+        ]
+        dup_meta = [
+            {"record_id": "d1", "domain": "math", "quality_score": 0.4},
+            {"record_id": "d2", "domain": "chat", "quality_score": 0.4},
+            {"record_id": "d3", "domain": "math", "quality_score": 0.4},
+        ]
+        cache_path = self.root / "dedup_cache.jsonl"
+        d_client = FakeCompletionsClient(batch_responder)
+        d_sc = OpenAILogpScorer(
+            model="small-lm",
+            mode="sequence",
+            batch_size=8,
+            workers=1,
+            cache_path=str(cache_path),
+            score_plugin=lambda m: 0.9 if m["domain"] == "math" else 0.3,
+            progress=False,
+            client=d_client,
+        )
+        d_scores = d_sc.score_batch(dup_recs, dup_meta)
+        self.assertEqual(d_scores, [0.9, 0.3, 0.9])
+        self.assertEqual(len(d_client.calls), 1)
+        # Only 2 unique prompts sent, and only 2 cache lines written
+        self.assertEqual(len(d_client.calls[0]["prompt"]), 2)
+        cache_lines = [ln for ln in cache_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(cache_lines), 2)
+
+        # Cache hit path respects on_error="fallback" and on_error="raise" when score_plugin fails
+        def flaky_plugin(m):
+            if m["record_id"] == "d2":
+                raise RuntimeError("boom on cached item")
+            return 0.8
+
+        fb_cached = OpenAILogpScorer(
+            model="small-lm",
+            mode="sequence",
+            cache_path=str(cache_path),
+            score_plugin=flaky_plugin,
+            on_error="fallback",
+            progress=False,
+            client=FakeCompletionsClient(batch_responder),
+        )
+        fb_res = fb_cached.score_batch(dup_recs, dup_meta)
+        self.assertEqual(fb_res, [0.8, 0.4, 0.8])
+        self.assertEqual(fb_cached.last_stats["errors"], 1)
+
+        strict_cached = OpenAILogpScorer(
+            model="small-lm",
+            mode="sequence",
+            cache_path=str(cache_path),
+            score_plugin=flaky_plugin,
+            on_error="raise",
+            progress=False,
+            client=FakeCompletionsClient(batch_responder),
+        )
+        with self.assertRaises(DataError) as err_ctx:
+            strict_cached.score_batch(dup_recs, dup_meta)
+        self.assertEqual(err_ctx.exception.code, "score_plugin_error")
+
+        # Unified common.plugins loader can also load standalone .py scorer plugins directly
+        scorer_script = self.root / "standalone_scorer.py"
+        scorer_script.write_text(
+            "class MiniScorer:\n"
+            "    def __init__(self, val=0.66):\n"
+            "        self.val = val\n"
+            "    def score_batch(self, records, metadata=None):\n"
+            "        return [self.val for _ in records]\n",
+            encoding="utf-8",
+        )
+        mini = load_plugin("scorer", f"{scorer_script}:MiniScorer", val=0.73)
+        self.assertEqual(mini.score_batch(recs), [0.73, 0.73, 0.73])
+
 
 def dotted_custom_rule(metrics: dict) -> float:
     return 0.88 if metrics["domain"] == "math" else 0.22
@@ -578,4 +694,5 @@ def dotted_custom_rule(metrics: dict) -> float:
 
 if __name__ == "__main__":
     unittest.main()
+
 

@@ -13,7 +13,7 @@ import yaml
 
 from datautil.common.errors import DataError
 from concurrent.futures import ProcessPoolExecutor
-from datautil.common.plugins import load_plugin
+from datautil.common.plugins import resolve_plugin_factory, resolve_script_spec_path
 from datautil.common.progress import ProgressBar
 from datautil.common.storage import output_writer
 from datautil.conversation.audit import (
@@ -457,23 +457,18 @@ def run_sft_recipe(
             metadata = merge_external_scores(metadata, ext_p)
         elif scorer_backend not in {"heuristic", "external_parquet", None, ""}:
             scorer_opts = dict(scorer_cfg.get("options") or {})
-            for path_key in ("cache_path", "details_path"):
-                val = scorer_opts.get(path_key)
-                if val is False:
-                    scorer_opts[path_key] = None
-                elif isinstance(val, str) and val.strip():
-                    scorer_opts[path_key] = str(_resolve_path(base_dir, val))
-            sp = scorer_opts.get("score_plugin")
-            if isinstance(sp, str) and sp.strip():
-                file_part, sep, attr_part = sp.rpartition(":") if ".py:" in sp else (sp, "", "")
-                if file_part.strip().endswith(".py"):
-                    resolved_script = str(_resolve_path(base_dir, file_part.strip()))
-                    scorer_opts["score_plugin"] = f"{resolved_script}:{attr_part}" if sep else resolved_script
-            if str(scorer_backend) in {"openai-logp", "logp", "openai-ppl"}:
-                if "cache_path" not in scorer_opts and use_resume:
-                    scorer_opts["cache_path"] = str(cache_dir / "logp_cache.jsonl")
-                scorer_opts.setdefault("progress", show_progress)
-            plugin = load_plugin("scorer", str(scorer_backend), **scorer_opts)
+            backend_spec = resolve_script_spec_path(str(scorer_backend), base_dir)
+            factory = resolve_plugin_factory("scorer", backend_spec)
+            prep = getattr(factory, "prepare_recipe_options", None)
+            if callable(prep):
+                scorer_opts = prep(
+                    scorer_opts,
+                    base_dir=base_dir,
+                    cache_dir=cache_dir,
+                    resume=use_resume,
+                    progress=show_progress,
+                )
+            plugin = factory(**scorer_opts) if callable(factory) else factory
             scores = plugin.score_batch(records, metadata)
             if len(scores) != len(metadata):
                 raise DataError(

@@ -1,20 +1,22 @@
-"""Token log-probability extraction, sliding windows, score transforms, and Parquet export."""
+"""Transport client, JSONL cache, logp math, and score_plugin helpers for OpenAILogpScorer."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-import hashlib
-import importlib
-import importlib.util
 import json
 import math
+import os
 from pathlib import Path
+import threading
+import time
 from typing import Any, Callable, Sequence
 
+from openai import APIError, OpenAI
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from datautil.common.errors import DataError
+from datautil.common.plugins import register_plugin, resolve_plugin_factory
 
 DEFAULT_SEQUENCE_FIELDS: tuple[str, ...] = (
     "system",
@@ -73,9 +75,38 @@ class LogpResult:
 
 
 def _attr(obj: Any, key: str, default: Any = None) -> Any:
-    if isinstance(obj, dict):
-        return obj.get(key, default)
-    return getattr(obj, key, default)
+    return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+
+def resolve_openai_credentials(
+    *,
+    model: str | None,
+    base_url: str | None,
+    api_key: str | None,
+    api_key_env: str | None,
+    has_injected_client: bool,
+) -> tuple[str, str, str | None]:
+    """Resolve (model, base_url, api_key) with zero-boilerplate defaults for local servers."""
+    resolved_model = model or os.environ.get("DATAUTIL_MODEL")
+    if not resolved_model or not str(resolved_model).strip():
+        raise DataError("missing_model", "Logp scorer requires options.model or DATAUTIL_MODEL")
+    resolved_url = str(
+        base_url
+        or os.environ.get("DATAUTIL_API_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL")
+        or "https://api.openai.com/v1"
+    )
+    if has_injected_client:
+        return str(resolved_model).strip(), resolved_url, None
+    if api_key is not None and str(api_key).strip():
+        resolved_key = str(api_key).strip()
+    elif api_key_env:
+        resolved_key = os.environ.get(str(api_key_env), "")
+        if not resolved_key:
+            raise DataError("missing_api_key", f"Environment variable {api_key_env} is not set")
+    else:
+        resolved_key = os.environ.get("DATAUTIL_API_KEY") or os.environ.get("OPENAI_API_KEY") or "EMPTY"
+    return str(resolved_model).strip(), resolved_url, resolved_key
 
 
 def extract_choice_logprobs(
@@ -129,7 +160,6 @@ def summarize_logprobs(
             total += lp
             count += 1
         return total, count
-
     for lp in token_logprobs:
         if lp is None:
             continue
@@ -141,11 +171,7 @@ def summarize_logprobs(
 def split_sliding_windows(
     text: str, window_chars: int, stride_chars: int
 ) -> list[tuple[str, int]]:
-    """Split ``text`` into overlapping windows as ``(chunk_text, score_start_char)``.
-
-    The first window scores from character 0; each subsequent window preserves
-    context overlap while scoring only the newly advanced suffix.
-    """
+    """Split ``text`` into overlapping windows as ``(chunk_text, score_start_char)``."""
     if window_chars <= 0 or len(text) <= window_chars:
         return [(text, 0)]
     step = max(1, min(stride_chars, window_chars))
@@ -155,9 +181,7 @@ def split_sliding_windows(
     n = len(text)
     while start < n:
         end = min(n, start + window_chars)
-        chunk = text[start:end]
-        score_from = max(0, prev_end - start)
-        windows.append((chunk, score_from))
+        windows.append((text[start:end], max(0, prev_end - start)))
         if end >= n:
             break
         prev_end = end
@@ -194,10 +218,7 @@ def transform_logp_score(
         score = math.exp(-(diff * diff) / max(0.5, target_nll))
     elif score_plugin == "ifd":
         val = 0.0 if ifd is None or not math.isfinite(ifd) or ifd <= 0.0 else ifd
-        if val <= max_ifd:
-            score = val / max(1e-6, max_ifd)
-        else:
-            score = 0.0
+        score = (val / max(1e-6, max_ifd)) if val <= max_ifd else 0.0
     else:
         raise DataError("invalid_logp_config", f"Unsupported score_plugin {score_plugin!r}")
     return round(max(0.0, min(1.0, score)), 4)
@@ -208,12 +229,7 @@ def load_score_plugin(
     *,
     default_name: str,
 ) -> tuple[str | None, Callable[[dict[str, Any]], float] | None]:
-    """Resolve ``score_plugin`` into ``(builtin_name, custom_callable)``.
-
-    Accepts a built-in preset name, a Python callable, a standalone plugin script
-    path (``path/to/script.py`` or ``path/to/script.py:func``), or a dotted import
-    path (``package.module:func``).
-    """
+    """Resolve ``score_plugin`` via the unified ``datautil.common.plugins`` loader."""
     if spec is None:
         return default_name, None
     if callable(spec):
@@ -224,56 +240,13 @@ def load_score_plugin(
     lower = raw.lower()
     if lower in VALID_SCORE_PLUGINS:
         return lower, None
-
-    if ".py:" in raw or raw.endswith(".py"):
-        if ".py:" in raw:
-            file_part, _, attr = raw.rpartition(":")
-        else:
-            file_part, attr = raw, "score"
-        script_path = Path(file_part.strip())
-        if not script_path.is_file():
-            raise DataError("invalid_logp_config", f"Score plugin script not found: {script_path}")
-        if not attr.strip():
-            raise DataError("invalid_logp_config", f"Missing function name in score_plugin {raw!r}")
-        mod_id = "_datautil_score_plugin_" + hashlib.sha256(str(script_path.resolve()).encode("utf-8")).hexdigest()[:12]
-        mod_spec = importlib.util.spec_from_file_location(mod_id, script_path)
-        if mod_spec is None or mod_spec.loader is None:
-            raise DataError("invalid_logp_config", f"Could not load score plugin script: {script_path}")
-        mod = importlib.util.module_from_spec(mod_spec)
-        try:
-            mod_spec.loader.exec_module(mod)
-        except Exception as exc:
-            raise DataError("invalid_logp_config", f"Error importing {script_path}: {exc}") from exc
-        target: Any = mod
-        for part in attr.strip().split("."):
-            if not hasattr(target, part):
-                raise DataError("invalid_logp_config", f"Attribute {attr!r} not found in {script_path}")
-            target = getattr(target, part)
-        if not callable(target):
-            raise DataError("invalid_logp_config", f"{raw!r} is not callable")
-        return None, target
-
-    if ":" in raw:
-        module_name, _, attr = raw.partition(":")
-        if not module_name or not attr:
-            raise DataError("invalid_logp_config", f"Invalid dotted score_plugin {raw!r}; expected 'module:func'")
-        try:
-            mod = importlib.import_module(module_name)
-        except ImportError as exc:
-            raise DataError("invalid_logp_config", f"Could not import {module_name!r}: {exc}") from exc
-        target = mod
-        for part in attr.split("."):
-            if not hasattr(target, part):
-                raise DataError("invalid_logp_config", f"Attribute {attr!r} not found in {module_name!r}")
-            target = getattr(target, part)
-        if not callable(target):
-            raise DataError("invalid_logp_config", f"{raw!r} is not callable")
-        return None, target
-
-    raise DataError(
-        "invalid_logp_config",
-        f"score_plugin must be one of {sorted(VALID_SCORE_PLUGINS)}, a 'script.py[:func]' path, or 'module:func', got {raw!r}",
-    )
+    try:
+        target = resolve_plugin_factory("score_plugin", raw, default_script_attr="score")
+    except DataError as exc:
+        raise DataError("invalid_logp_config", str(exc), exc.location) from exc
+    if not callable(target):
+        raise DataError("invalid_logp_config", f"score_plugin {raw!r} is not callable")
+    return None, target
 
 
 def invoke_score_plugin(fn: Callable[[dict[str, Any]], float], metrics: dict[str, Any]) -> float:
@@ -287,57 +260,6 @@ def invoke_score_plugin(fn: Callable[[dict[str, Any]], float], metrics: dict[str
     if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
         raise DataError("score_plugin_error", f"Custom score_plugin must return a finite float, got {val!r}")
     return round(max(0.0, min(1.0, float(val))), 4)
-
-
-def write_logp_details(results: Sequence[LogpResult], path: Path) -> None:
-    """Export per-record logp/NLL/PPL/IFD metrics to Zstd Parquet or JSONL."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.suffix.lower() == ".parquet":
-        columns = {
-            "record_id": [r.record_id for r in results],
-            "quality_score": [float(r.quality_score) for r in results],
-            "token_count": [int(r.token_count) for r in results],
-            "total_logp": [float(r.total_logp) if r.total_logp is not None else None for r in results],
-            "total_nll": [float(r.total_nll) if r.total_nll is not None else None for r in results],
-            "mean_nll": [float(r.mean_nll) if r.mean_nll is not None else None for r in results],
-            "ppl": [float(r.ppl) if r.ppl is not None else None for r in results],
-            "uncond_ppl": [float(r.uncond_ppl) if r.uncond_ppl is not None else None for r in results],
-            "ifd": [float(r.ifd) if r.ifd is not None else None for r in results],
-            "model": [r.model for r in results],
-            "mode": [r.mode for r in results],
-            "cached": [bool(r.cached) for r in results],
-            "error": [r.error for r in results],
-        }
-        table = pa.table(columns, schema=LOGP_DETAILS_SCHEMA)
-        pq.write_table(table, path, compression="zstd")
-    else:
-        with path.open("w", encoding="utf-8", newline="\n") as fh:
-            for r in results:
-                fh.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
-
-
-def load_logp_cache(cache_path: Path | None) -> dict[str, dict[str, Any]]:
-    """Load valid cached logp records keyed by cache_key."""
-    if cache_path is None or not cache_path.exists():
-        return {}
-    loaded: dict[str, dict[str, Any]] = {}
-    with cache_path.open("r", encoding="utf-8", newline="\n") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if (
-                isinstance(item, dict)
-                and isinstance(item.get("cache_key"), str)
-                and isinstance(item.get("mean_nll"), (int, float))
-                and not item.get("error")
-            ):
-                loaded[item["cache_key"]] = item
-    return loaded
 
 
 def build_score_metrics(
@@ -372,3 +294,250 @@ def build_score_metrics(
         "meta": dict(meta) if meta else {},
     }
 
+
+def write_logp_details(results: Sequence[LogpResult], path: Path) -> None:
+    """Export per-record logp/NLL/PPL/IFD metrics to Zstd Parquet or JSONL."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".parquet":
+        columns = {
+            "record_id": [r.record_id for r in results],
+            "quality_score": [float(r.quality_score) for r in results],
+            "token_count": [int(r.token_count) for r in results],
+            "total_logp": [float(r.total_logp) if r.total_logp is not None else None for r in results],
+            "total_nll": [float(r.total_nll) if r.total_nll is not None else None for r in results],
+            "mean_nll": [float(r.mean_nll) if r.mean_nll is not None else None for r in results],
+            "ppl": [float(r.ppl) if r.ppl is not None else None for r in results],
+            "uncond_ppl": [float(r.uncond_ppl) if r.uncond_ppl is not None else None for r in results],
+            "ifd": [float(r.ifd) if r.ifd is not None else None for r in results],
+            "model": [r.model for r in results],
+            "mode": [r.mode for r in results],
+            "cached": [bool(r.cached) for r in results],
+            "error": [r.error for r in results],
+        }
+        pq.write_table(pa.table(columns, schema=LOGP_DETAILS_SCHEMA), path, compression="zstd")
+    else:
+        with path.open("w", encoding="utf-8", newline="\n") as fh:
+            for r in results:
+                fh.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
+
+
+class JsonlScoreCache:
+    """Thread-safe, append-only JSONL disk cache for raw logp metrics."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self._fh: Any = None
+        self._lock = threading.Lock()
+        self.entries: dict[str, dict[str, Any]] = {}
+
+    def load(self) -> dict[str, dict[str, Any]]:
+        if self.path is None or not self.path.exists():
+            self.entries = {}
+            return self.entries
+        loaded: dict[str, dict[str, Any]] = {}
+        with self.path.open("r", encoding="utf-8", newline="\n") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("cache_key"), str)
+                    and isinstance(item.get("mean_nll"), (int, float))
+                    and not item.get("error")
+                ):
+                    loaded[item["cache_key"]] = item
+        self.entries = loaded
+        return loaded
+
+    def open_append(self) -> None:
+        if self.path is None or self._fh is not None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = self.path.open("a", encoding="utf-8", newline="\n")
+
+    def append(self, cache_key: str, res: LogpResult) -> None:
+        if self._fh is None:
+            return
+        entry = {
+            "cache_key": cache_key,
+            "record_id": res.record_id,
+            "token_count": res.token_count,
+            "total_logp": res.total_logp,
+            "total_nll": res.total_nll,
+            "mean_nll": res.mean_nll,
+            "ppl": res.ppl,
+            "uncond_ppl": res.uncond_ppl,
+            "ifd": res.ifd,
+            "model": res.model,
+            "mode": res.mode,
+        }
+        with self._lock:
+            self._fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            self._fh.flush()
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def __enter__(self) -> "JsonlScoreCache":
+        self.load()
+        return self
+
+    def __exit__(self, _t: Any, _v: Any, _tb: Any) -> None:
+        self.close()
+
+
+class CompletionsLogpClient:
+    """OpenAI-compatible ``/v1/completions`` transport with retries and max_tokens=0->1 fallback."""
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        base_url: str,
+        api_key: str | None,
+        max_tokens: int = 0,
+        extra_body: dict[str, Any] | None = None,
+        batch_size: int = 8,
+        window_chars: int | None = None,
+        stride_chars: int | None = None,
+        timeout: float = 60.0,
+        max_retries: int = 3,
+        retry_backoff: float = 1.0,
+        injected_client: Any | None = None,
+        openai_cls: Any = OpenAI,
+    ) -> None:
+        self.model = model
+        self.base_url = base_url
+        self._api_key = api_key
+        self._max_tokens = int(max_tokens)
+        self._max_tokens_lock = threading.Lock()
+        self.extra_body = dict(extra_body) if extra_body else None
+        self.batch_size = int(batch_size)
+        self.window_chars = window_chars
+        self.stride_chars = stride_chars
+        self.timeout = float(timeout)
+        self.max_retries = int(max_retries)
+        self.retry_backoff = float(retry_backoff)
+        self._injected_client = injected_client
+        self._openai_cls = openai_cls
+        self._client: Any = None
+
+    def __enter__(self) -> "CompletionsLogpClient":
+        self._client = (
+            self._injected_client
+            if self._injected_client is not None
+            else self._openai_cls(
+                api_key=self._api_key,
+                base_url=self.base_url,
+                timeout=self.timeout,
+                max_retries=0,
+            )
+        )
+        return self
+
+    def __exit__(self, _t: Any, _v: Any, _tb: Any) -> None:
+        if self._injected_client is None and self._client is not None and hasattr(self._client, "close"):
+            self._client.close()
+        self._client = None
+
+    def fetch_batch(
+        self, prompts: list[str], location: str = ""
+    ) -> list[tuple[list[float | None], list[int] | None]]:
+        """Fetch echo token logprobs for one or more prompts."""
+        attempt = 0
+        while True:
+            with self._max_tokens_lock:
+                cur_max_tokens = self._max_tokens
+            body: dict[str, Any] = {
+                "model": self.model,
+                "prompt": prompts if len(prompts) > 1 else prompts[0],
+                "max_tokens": cur_max_tokens,
+                "temperature": 0.0,
+                "echo": True,
+                "logprobs": 1,
+            }
+            if self.extra_body:
+                body["extra_body"] = self.extra_body
+            try:
+                response = self._client.completions.create(**body)
+                choices = response.choices
+                if len(choices) != len(prompts):
+                    raise DataError(
+                        "logp_response",
+                        f"Expected {len(prompts)} choices, got {len(choices)}",
+                        location,
+                    )
+                ordered = sorted(choices, key=lambda c: int(_attr(c, "index", 0)))
+                return [extract_choice_logprobs(ch, drop_trailing=cur_max_tokens) for ch in ordered]
+            except APIError as exc:
+                status = getattr(exc, "status_code", None)
+                if cur_max_tokens == 0 and status in {400, 422}:
+                    with self._max_tokens_lock:
+                        self._max_tokens = 1
+                    continue
+                retriable = status is None or status in {408, 409, 429} or status >= 500
+                if attempt < self.max_retries and retriable:
+                    attempt += 1
+                    time.sleep(self.retry_backoff * (2 ** (attempt - 1)))
+                    continue
+                raise DataError("logp_api_error", str(exc), location) from exc
+            except DataError:
+                raise
+            except (IndexError, TypeError, AttributeError) as exc:
+                if attempt < self.max_retries:
+                    attempt += 1
+                    time.sleep(self.retry_backoff * (2 ** (attempt - 1)))
+                    continue
+                raise DataError("logp_response", f"Malformed completions response: {exc}", location) from exc
+
+    def score_sequence(
+        self, text: str, *, start_char_offset: int = 0, location: str = ""
+    ) -> tuple[float, int]:
+        """Score a single sequence with optional sliding windows or prefix subtraction fallback."""
+        if not text:
+            return 0.0, 0
+        if self.window_chars is not None and len(text) > self.window_chars:
+            step = max(1, min(self.stride_chars or self.window_chars, self.window_chars))
+            windows = split_sliding_windows(text, self.window_chars, step)
+            chunks = [w[0] for w in windows]
+            parsed: list[tuple[list[float | None], list[int] | None]] = []
+            for i in range(0, len(chunks), self.batch_size):
+                parsed.extend(self.fetch_batch(chunks[i : i + self.batch_size], location))
+            total_lp, total_tok, abs_pos = 0.0, 0, 0
+            for (chunk, win_start), (lps, offs) in zip(windows, parsed):
+                eff_start = max(win_start, start_char_offset - abs_pos)
+                if eff_start < len(chunk):
+                    lp_sum, tok_n = summarize_logprobs(lps, offs, start_char_offset=eff_start)
+                    total_lp += lp_sum
+                    total_tok += tok_n
+                abs_pos += step
+            return total_lp, total_tok
+
+        lps, offs = self.fetch_batch([text], location)[0]
+        if start_char_offset > 0 and offs is None:
+            pref_lps, _ = self.fetch_batch([text[:start_char_offset]], location)[0]
+            full_lp, full_tok = summarize_logprobs(lps)
+            pref_lp, pref_tok = summarize_logprobs(pref_lps)
+            return full_lp - pref_lp, max(0, full_tok - pref_tok)
+        return summarize_logprobs(lps, offs, start_char_offset=start_char_offset)
+
+
+# Register built-in score plugins in the unified registry for discoverability.
+for _builtin_name in sorted(VALID_SCORE_PLUGINS):
+    register_plugin(
+        "score_plugin",
+        _builtin_name,
+        lambda m, _n=_builtin_name: transform_logp_score(
+            mean_nll=float(m["mean_nll"]),
+            ppl=float(m["ppl"]),
+            ifd=m.get("ifd"),
+            score_plugin=_n,
+        ),
+    )

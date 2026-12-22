@@ -1,16 +1,20 @@
 """Lightweight plugin registry and loader for optional datautil extensions.
 
-Plugins can be resolved in three ways without adding heavy core dependencies:
+Plugins can be resolved in four ways without adding heavy core dependencies:
 1. Built-in lazy factories registered in ``_REGISTRY`` (e.g. ``bge-m3``).
 2. Python package entry points under ``datautil.<kind>`` (e.g. ``datautil.embedding``,
-   ``datautil.scorer``, ``datautil.resolver``).
-3. Explicit dotted import paths in YAML configs (``package.module:ClassName``).
+   ``datautil.scorer``, ``datautil.resolver``, ``datautil.score_plugin``).
+3. Explicit dotted import paths in YAML configs (``package.module:ObjectName``).
+4. Standalone Python script paths (``path/to/plugin.py:ObjectName``).
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 from importlib.metadata import entry_points
+import importlib.util
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import numpy as np
@@ -21,6 +25,7 @@ PLUGIN_GROUPS: dict[str, str] = {
     "embedding": "datautil.embedding",
     "scorer": "datautil.scorer",
     "resolver": "datautil.resolver",
+    "score_plugin": "datautil.score_plugin",
 }
 
 _REGISTRY: dict[str, dict[str, Callable[..., Any]]] = {
@@ -56,6 +61,29 @@ def list_plugins(kind: str) -> list[str]:
     return sorted(names)
 
 
+def resolve_script_spec_path(spec: str, base_dir: Path) -> str:
+    """Resolve a relative ``.py`` plugin script path against ``base_dir``."""
+    raw = spec.strip()
+    file_part, sep, attr_part = raw.rpartition(":") if ".py:" in raw else (raw, "", "")
+    if not file_part.strip().endswith(".py"):
+        return spec
+    p = Path(file_part.strip())
+    resolved = p if p.is_absolute() else (base_dir / p).resolve()
+    return f"{resolved}:{attr_part}" if sep else str(resolved)
+
+
+def _extract_attr(mod: Any, attr: str, source: str) -> Any:
+    obj = mod
+    for part in attr.split("."):
+        if not hasattr(obj, part):
+            raise DataError(
+                "plugin_import_error",
+                f"Plugin attribute {attr!r} not found in {source}",
+            )
+        obj = getattr(obj, part)
+    return obj
+
+
 def _load_dotted(spec: str) -> Any:
     module_name, _, attr = spec.partition(":")
     if not module_name or not attr:
@@ -70,19 +98,43 @@ def _load_dotted(spec: str) -> Any:
             "plugin_import_error",
             f"Could not import plugin module {module_name!r}: {exc}",
         ) from exc
-    obj = mod
-    for part in attr.split("."):
-        if not hasattr(obj, part):
-            raise DataError(
-                "plugin_import_error",
-                f"Plugin attribute {attr!r} not found in module {module_name!r}",
-            )
-        obj = getattr(obj, part)
-    return obj
+    return _extract_attr(mod, attr, f"module {module_name!r}")
 
 
-def load_plugin(kind: str, spec: str, **kwargs: Any) -> Any:
-    """Resolve and instantiate a plugin by registered name, entry point, or dotted path."""
+def _load_script_object(spec: str, *, default_attr: str | None = None) -> Any:
+    raw = spec.strip()
+    if ".py:" in raw:
+        file_part, _, attr = raw.rpartition(":")
+    else:
+        file_part, attr = raw, (default_attr or "")
+    attr = attr.strip()
+    if not attr:
+        raise DataError(
+            "invalid_plugin_spec",
+            f"Script plugin spec must look like 'path/to/plugin.py:ObjectName', got {spec!r}",
+        )
+    script_path = Path(file_part.strip())
+    if not script_path.is_file():
+        raise DataError("plugin_import_error", f"Plugin script not found: {script_path}")
+    mod_id = "_datautil_plugin_" + hashlib.sha256(str(script_path.resolve()).encode("utf-8")).hexdigest()[:12]
+    mod_spec = importlib.util.spec_from_file_location(mod_id, script_path)
+    if mod_spec is None or mod_spec.loader is None:
+        raise DataError("plugin_import_error", f"Could not load plugin script: {script_path}")
+    mod = importlib.util.module_from_spec(mod_spec)
+    try:
+        mod_spec.loader.exec_module(mod)
+    except Exception as exc:
+        raise DataError("plugin_import_error", f"Error importing plugin script {script_path}: {exc}") from exc
+    return _extract_attr(mod, attr, str(script_path))
+
+
+def resolve_plugin_factory(
+    kind: str,
+    spec: str,
+    *,
+    default_script_attr: str | None = None,
+) -> Any:
+    """Resolve a plugin factory/class/callable without instantiating it."""
     if kind not in PLUGIN_GROUPS:
         raise DataError(
             "invalid_plugin_kind",
@@ -91,18 +143,20 @@ def load_plugin(kind: str, spec: str, **kwargs: Any) -> Any:
     if not isinstance(spec, str) or not spec.strip():
         raise DataError("invalid_plugin_spec", "Plugin spec must be a nonempty string")
 
-    factory: Callable[..., Any] | None = None
-    if ":" in spec:
-        factory = _load_dotted(spec)
-    elif spec in _REGISTRY[kind]:
-        factory = _REGISTRY[kind][spec]
-    else:
+    raw = spec.strip()
+    if ".py:" in raw or raw.endswith(".py"):
+        return _load_script_object(raw, default_attr=default_script_attr)
+    if ":" in raw:
+        return _load_dotted(raw)
+
+    factory: Any = _REGISTRY[kind].get(raw)
+    if factory is None:
         group = PLUGIN_GROUPS[kind]
         eps = entry_points()
         selected = (
-            eps.select(group=group, name=spec)
+            eps.select(group=group, name=raw)
             if hasattr(eps, "select")
-            else [ep for ep in eps.get(group, []) if ep.name == spec]
+            else [ep for ep in eps.get(group, []) if ep.name == raw]
         )
         for ep in selected:
             factory = ep.load()
@@ -112,8 +166,14 @@ def load_plugin(kind: str, spec: str, **kwargs: Any) -> Any:
         avail = list_plugins(kind)
         raise DataError(
             "unknown_plugin",
-            f"Unknown {kind} plugin {spec!r}; available={avail} or pass 'module:Class'",
+            f"Unknown {kind} plugin {spec!r}; available={avail}, 'script.py:Obj', or 'module:Obj'",
         )
+    return factory
+
+
+def load_plugin(kind: str, spec: str, **kwargs: Any) -> Any:
+    """Resolve and instantiate a plugin by registered name, entry point, script, or dotted path."""
+    factory = resolve_plugin_factory(kind, spec)
     return factory(**kwargs) if callable(factory) else factory
 
 
