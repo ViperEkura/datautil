@@ -32,7 +32,7 @@ DEFAULT_RESPONSE_FIELDS: tuple[str, ...] = (
 )
 
 VALID_LOGP_MODES: frozenset[str] = frozenset({"sequence", "conditional", "ifd"})
-VALID_SCORE_TRANSFORMS: frozenset[str] = frozenset({"low_ppl", "high_ppl", "band_ppl", "ifd"})
+VALID_SCORE_PLUGINS: frozenset[str] = frozenset({"low_ppl", "high_ppl", "band_ppl", "ifd"})
 
 LOGP_DETAILS_SCHEMA = pa.schema(
     [
@@ -175,7 +175,7 @@ def transform_logp_score(
     mean_nll: float,
     ppl: float,
     ifd: float | None,
-    score_transform: str,
+    score_plugin: str,
     target_ppl: float = 10.0,
     max_ppl: float | None = None,
     max_ifd: float = 1.0,
@@ -183,32 +183,32 @@ def transform_logp_score(
     """Map NLL / PPL / IFD into a deterministic [0.0, 1.0] quality score."""
     if max_ppl is not None and ppl > max_ppl:
         return 0.0
-    if score_transform == "low_ppl":
+    if score_plugin == "low_ppl":
         score = 1.0 / (1.0 + max(0.0, mean_nll))
-    elif score_transform == "high_ppl":
+    elif score_plugin == "high_ppl":
         nll = max(0.0, mean_nll)
         score = nll / (1.0 + nll)
-    elif score_transform == "band_ppl":
+    elif score_plugin == "band_ppl":
         target_nll = math.log(max(1.01, target_ppl))
         diff = abs(max(0.0, mean_nll) - target_nll)
         score = math.exp(-(diff * diff) / max(0.5, target_nll))
-    elif score_transform == "ifd":
+    elif score_plugin == "ifd":
         val = 0.0 if ifd is None or not math.isfinite(ifd) or ifd <= 0.0 else ifd
         if val <= max_ifd:
             score = val / max(1e-6, max_ifd)
         else:
             score = 0.0
     else:
-        raise DataError("invalid_logp_config", f"Unsupported score_transform {score_transform!r}")
+        raise DataError("invalid_logp_config", f"Unsupported score_plugin {score_plugin!r}")
     return round(max(0.0, min(1.0, score)), 4)
 
 
-def load_score_transform(
+def load_score_plugin(
     spec: str | Callable[[dict[str, Any]], float] | None,
     *,
     default_name: str,
 ) -> tuple[str | None, Callable[[dict[str, Any]], float] | None]:
-    """Resolve ``score_transform`` into ``(builtin_name, custom_callable)``.
+    """Resolve ``score_plugin`` into ``(builtin_name, custom_callable)``.
 
     Accepts a built-in preset name, a Python callable, a standalone plugin script
     path (``path/to/script.py`` or ``path/to/script.py:func``), or a dotted import
@@ -219,10 +219,10 @@ def load_score_transform(
     if callable(spec):
         return None, spec
     if not isinstance(spec, str) or not spec.strip():
-        raise DataError("invalid_logp_config", "score_transform must be a preset name, script/module spec, or callable")
+        raise DataError("invalid_logp_config", "score_plugin must be a preset name, script/module spec, or callable")
     raw = spec.strip()
     lower = raw.lower()
-    if lower in VALID_SCORE_TRANSFORMS:
+    if lower in VALID_SCORE_PLUGINS:
         return lower, None
 
     if ".py:" in raw or raw.endswith(".py"):
@@ -232,13 +232,13 @@ def load_score_transform(
             file_part, attr = raw, "score"
         script_path = Path(file_part.strip())
         if not script_path.is_file():
-            raise DataError("invalid_logp_config", f"Score transform script not found: {script_path}")
+            raise DataError("invalid_logp_config", f"Score plugin script not found: {script_path}")
         if not attr.strip():
-            raise DataError("invalid_logp_config", f"Missing function name in score_transform {raw!r}")
+            raise DataError("invalid_logp_config", f"Missing function name in score_plugin {raw!r}")
         mod_id = "_datautil_score_plugin_" + hashlib.sha256(str(script_path.resolve()).encode("utf-8")).hexdigest()[:12]
         mod_spec = importlib.util.spec_from_file_location(mod_id, script_path)
         if mod_spec is None or mod_spec.loader is None:
-            raise DataError("invalid_logp_config", f"Could not load score transform script: {script_path}")
+            raise DataError("invalid_logp_config", f"Could not load score plugin script: {script_path}")
         mod = importlib.util.module_from_spec(mod_spec)
         try:
             mod_spec.loader.exec_module(mod)
@@ -256,7 +256,7 @@ def load_score_transform(
     if ":" in raw:
         module_name, _, attr = raw.partition(":")
         if not module_name or not attr:
-            raise DataError("invalid_logp_config", f"Invalid dotted score_transform {raw!r}; expected 'module:func'")
+            raise DataError("invalid_logp_config", f"Invalid dotted score_plugin {raw!r}; expected 'module:func'")
         try:
             mod = importlib.import_module(module_name)
         except ImportError as exc:
@@ -272,20 +272,20 @@ def load_score_transform(
 
     raise DataError(
         "invalid_logp_config",
-        f"score_transform must be one of {sorted(VALID_SCORE_TRANSFORMS)}, a 'script.py[:func]' path, or 'module:func', got {raw!r}",
+        f"score_plugin must be one of {sorted(VALID_SCORE_PLUGINS)}, a 'script.py[:func]' path, or 'module:func', got {raw!r}",
     )
 
 
-def invoke_custom_transform(fn: Callable[[dict[str, Any]], float], metrics: dict[str, Any]) -> float:
-    """Invoke a user-defined score transform callable and validate its [0.0, 1.0] output."""
+def invoke_score_plugin(fn: Callable[[dict[str, Any]], float], metrics: dict[str, Any]) -> float:
+    """Invoke a user-defined score_plugin callable and validate its [0.0, 1.0] output."""
     try:
         val = fn(metrics)
     except DataError:
         raise
     except Exception as exc:
-        raise DataError("score_transform_error", f"Custom score_transform failed: {exc}") from exc
+        raise DataError("score_plugin_error", f"Custom score_plugin failed: {exc}") from exc
     if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
-        raise DataError("score_transform_error", f"Custom score_transform must return a finite float, got {val!r}")
+        raise DataError("score_plugin_error", f"Custom score_plugin must return a finite float, got {val!r}")
     return round(max(0.0, min(1.0, float(val))), 4)
 
 
@@ -353,7 +353,7 @@ def build_score_metrics(
     ifd: float | None,
     meta: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Assemble the metrics dictionary passed to custom score_transform plugins."""
+    """Assemble the metrics dictionary passed to custom score_plugin functions."""
     heur = float(meta.get("quality_score", 0.5)) if meta else 0.5
     return {
         "record_id": record_id,

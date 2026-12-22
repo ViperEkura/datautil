@@ -463,12 +463,12 @@ def run_sft_recipe(
                     scorer_opts[path_key] = None
                 elif isinstance(val, str) and val.strip():
                     scorer_opts[path_key] = str(_resolve_path(base_dir, val))
-            st = scorer_opts.get("score_transform")
-            if isinstance(st, str) and st.strip():
-                file_part, sep, attr_part = st.rpartition(":") if ".py:" in st else (st, "", "")
+            sp = scorer_opts.get("score_plugin")
+            if isinstance(sp, str) and sp.strip():
+                file_part, sep, attr_part = sp.rpartition(":") if ".py:" in sp else (sp, "", "")
                 if file_part.strip().endswith(".py"):
                     resolved_script = str(_resolve_path(base_dir, file_part.strip()))
-                    scorer_opts["score_transform"] = f"{resolved_script}:{attr_part}" if sep else resolved_script
+                    scorer_opts["score_plugin"] = f"{resolved_script}:{attr_part}" if sep else resolved_script
             if str(scorer_backend) in {"openai-logp", "logp", "openai-ppl"}:
                 if "cache_path" not in scorer_opts and use_resume:
                     scorer_opts["cache_path"] = str(cache_dir / "logp_cache.jsonl")

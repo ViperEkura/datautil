@@ -22,14 +22,14 @@ from datautil.conversation._logp_helpers import (
     DEFAULT_SEQUENCE_FIELDS,
     LOGP_DETAILS_SCHEMA,
     VALID_LOGP_MODES,
-    VALID_SCORE_TRANSFORMS,
+    VALID_SCORE_PLUGINS,
     LogpResult,
     build_score_metrics,
     compute_ppl,
     extract_choice_logprobs,
-    invoke_custom_transform,
+    invoke_score_plugin,
     load_logp_cache,
-    load_score_transform,
+    load_score_plugin,
     split_sliding_windows,
     summarize_logprobs,
     transform_logp_score,
@@ -46,10 +46,10 @@ __all__ = [
     "LogpResult",
     "OpenAILogpScorer",
     "VALID_LOGP_MODES",
-    "VALID_SCORE_TRANSFORMS",
+    "VALID_SCORE_PLUGINS",
     "compute_ppl",
     "extract_choice_logprobs",
-    "load_score_transform",
+    "load_score_plugin",
     "split_sliding_windows",
     "summarize_logprobs",
     "transform_logp_score",
@@ -75,7 +75,7 @@ class OpenAILogpScorer:
         api_key: str | None = None,
         api_key_env: str | None = None,
         mode: str = "sequence",
-        score_transform: str | Callable[[dict[str, Any]], float] | None = None,
+        score_plugin: str | Callable[[dict[str, Any]], float] | None = None,
         target_ppl: float = 10.0,
         max_ppl: float | None = None,
         max_ifd: float = 1.0,
@@ -130,8 +130,8 @@ class OpenAILogpScorer:
         resolved_mode = str(mode).strip().lower()
         if resolved_mode not in VALID_LOGP_MODES:
             raise DataError("invalid_logp_config", f"mode must be one of {sorted(VALID_LOGP_MODES)}, got {mode!r}")
-        builtin_transform, custom_transform = load_score_transform(
-            score_transform,
+        builtin_plugin, custom_plugin = load_score_plugin(
+            score_plugin,
             default_name="ifd" if resolved_mode == "ifd" else "low_ppl",
         )
         if batch_size < 1 or workers < 1 or max_retries < 0 or retry_backoff < 0:
@@ -148,8 +148,8 @@ class OpenAILogpScorer:
             raise DataError("invalid_logp_config", "window_chars and stride_chars must be positive")
 
         self.mode = resolved_mode
-        self.score_transform = builtin_transform or "custom"
-        self._custom_transform = custom_transform
+        self.score_plugin = builtin_plugin or "custom"
+        self._custom_score_plugin = custom_plugin
         self.target_ppl = float(target_ppl)
         self.max_ppl = float(max_ppl) if max_ppl is not None else None
         self.max_ifd = float(max_ifd)
@@ -340,7 +340,7 @@ class OpenAILogpScorer:
         meta: dict[str, Any] | None,
     ) -> float:
         heur = float(meta.get("quality_score", 0.5)) if meta else 0.5
-        if self._custom_transform is not None:
+        if self._custom_score_plugin is not None:
             metrics = build_score_metrics(
                 record_id=record_id,
                 mode=self.mode,
@@ -353,13 +353,13 @@ class OpenAILogpScorer:
                 ifd=ifd,
                 meta=meta,
             )
-            base = invoke_custom_transform(self._custom_transform, metrics)
+            base = invoke_score_plugin(self._custom_score_plugin, metrics)
         else:
             base = transform_logp_score(
                 mean_nll=mean_nll,
                 ppl=ppl,
                 ifd=ifd,
-                score_transform=self.score_transform,
+                score_plugin=self.score_plugin,
                 target_ppl=self.target_ppl,
                 max_ppl=self.max_ppl,
                 max_ifd=self.max_ifd,

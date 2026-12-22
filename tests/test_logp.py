@@ -108,35 +108,35 @@ class LogpHelpersTests(DatautilTestCase):
         windows = split_sliding_windows("abcdefghij", window_chars=4, stride_chars=2)
         self.assertEqual(windows, [("abcd", 0), ("cdef", 2), ("efgh", 2), ("ghij", 2)])
 
-    def test_score_transforms(self):
+    def test_score_plugins(self):
         self.assertAlmostEqual(
-            transform_logp_score(mean_nll=1.0, ppl=math.e, ifd=None, score_transform="low_ppl"),
+            transform_logp_score(mean_nll=1.0, ppl=math.e, ifd=None, score_plugin="low_ppl"),
             0.5,
         )
         self.assertAlmostEqual(
-            transform_logp_score(mean_nll=1.0, ppl=math.e, ifd=None, score_transform="high_ppl"),
+            transform_logp_score(mean_nll=1.0, ppl=math.e, ifd=None, score_plugin="high_ppl"),
             0.5,
         )
         self.assertEqual(
-            transform_logp_score(mean_nll=4.0, ppl=54.6, ifd=None, score_transform="low_ppl", max_ppl=20.0),
+            transform_logp_score(mean_nll=4.0, ppl=54.6, ifd=None, score_plugin="low_ppl", max_ppl=20.0),
             0.0,
         )
         # band_ppl peaks at target_ppl
         at_target = transform_logp_score(
-            mean_nll=math.log(10.0), ppl=10.0, ifd=None, score_transform="band_ppl", target_ppl=10.0
+            mean_nll=math.log(10.0), ppl=10.0, ifd=None, score_plugin="band_ppl", target_ppl=10.0
         )
         away = transform_logp_score(
-            mean_nll=math.log(50.0), ppl=50.0, ifd=None, score_transform="band_ppl", target_ppl=10.0
+            mean_nll=math.log(50.0), ppl=50.0, ifd=None, score_plugin="band_ppl", target_ppl=10.0
         )
         self.assertAlmostEqual(at_target, 1.0)
         self.assertLess(away, at_target)
         # IFD > max_ifd penalized to 0.0
         self.assertAlmostEqual(
-            transform_logp_score(mean_nll=1.0, ppl=2.7, ifd=0.75, score_transform="ifd", max_ifd=1.0),
+            transform_logp_score(mean_nll=1.0, ppl=2.7, ifd=0.75, score_plugin="ifd", max_ifd=1.0),
             0.75,
         )
         self.assertEqual(
-            transform_logp_score(mean_nll=1.0, ppl=2.7, ifd=1.25, score_transform="ifd", max_ifd=1.0),
+            transform_logp_score(mean_nll=1.0, ppl=2.7, ifd=1.25, score_plugin="ifd", max_ifd=1.0),
             0.0,
         )
 
@@ -425,7 +425,7 @@ class OpenAILogpScorerTests(DatautilTestCase):
         self.assertIn("## Scorer Summary", audit_md)
         self.assertIn("Mean PPL", audit_md)
 
-    def test_custom_score_transform_plugin_script_dotted_and_callable(self):
+    def test_custom_score_plugin_script_dotted_and_callable(self):
         plugin_dir = self.root / "plugins"
         plugin_dir.mkdir(parents=True, exist_ok=True)
         script = plugin_dir / "my_score.py"
@@ -461,7 +461,7 @@ class OpenAILogpScorerTests(DatautilTestCase):
         # 1) Standalone script path defaulting to `score` function
         scorer1 = OpenAILogpScorer(
             model="small-lm",
-            score_transform=str(script),
+            score_plugin=str(script),
             cache_path=str(cache_path),
             progress=False,
             client=client1,
@@ -474,7 +474,7 @@ class OpenAILogpScorerTests(DatautilTestCase):
         client2 = FakeCompletionsClient(responder)
         scorer2 = OpenAILogpScorer(
             model="small-lm",
-            score_transform=f"{script}:prefer_high_nll",
+            score_plugin=f"{script}:prefer_high_nll",
             cache_path=str(cache_path),
             progress=False,
             client=client2,
@@ -487,7 +487,7 @@ class OpenAILogpScorerTests(DatautilTestCase):
         # 3) Direct Python callable & dotted module path
         scorer3 = OpenAILogpScorer(
             model="small-lm",
-            score_transform=lambda m: 0.77 if m["token_count"] > 0 else 0.0,
+            score_plugin=lambda m: 0.77 if m["token_count"] > 0 else 0.0,
             cache_path=str(cache_path),
             progress=False,
             client=FakeCompletionsClient(responder),
@@ -496,7 +496,7 @@ class OpenAILogpScorerTests(DatautilTestCase):
 
         scorer4 = OpenAILogpScorer(
             model="small-lm",
-            score_transform="test_logp:dotted_custom_rule",
+            score_plugin="test_logp:dotted_custom_rule",
             cache_path=str(cache_path),
             progress=False,
             client=FakeCompletionsClient(responder),
@@ -539,7 +539,7 @@ class OpenAILogpScorerTests(DatautilTestCase):
                             "options": {
                                 "model": "small-lm",
                                 "base_url": "http://localhost:8000/v1",
-                                "score_transform": "plugins/my_score.py:prefer_high_nll",
+                                "score_plugin": "plugins/my_score.py:prefer_high_nll",
                             },
                         }
                     },
@@ -568,7 +568,7 @@ class OpenAILogpScorerTests(DatautilTestCase):
 
         # Missing script raises invalid_logp_config
         with self.assertRaises(DataError) as ctx:
-            OpenAILogpScorer(model="small-lm", score_transform=str(plugin_dir / "missing.py"), client=client1)
+            OpenAILogpScorer(model="small-lm", score_plugin=str(plugin_dir / "missing.py"), client=client1)
         self.assertEqual(ctx.exception.code, "invalid_logp_config")
 
 
