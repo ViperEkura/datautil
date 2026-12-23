@@ -1,0 +1,116 @@
+# Example OpenAI-compatible seed-based SFT synthesis recipe.
+# Run with: datautil run examples/sft-synth-recipe.yaml
+version: 1
+mode: sft-synth
+run_name: agent_cot_synth_v1
+output_dir: ./out/sft-synth-v1
+seed: 42
+resume: true
+progress: true
+
+# 1. Seed sources (supports conversations, prompts, and chunked documents)
+seeds:
+  - name: seed_conv
+    path: ./seeds/seed_conversations.jsonl
+    kind: conversations        # conversations | prompts | documents
+    format: openai-messages    # optional; auto-detected when omitted
+    domain: coding
+    lang: zh
+  - name: seed_docs
+    path: ./seeds/tech_docs/
+    kind: documents
+    chunk_chars: 2000
+    overlap_chars: 200
+    domain: knowledge
+    lang: zh
+
+# Optional persona pool for persona_instruct strategy
+personas: ./seeds/personas.jsonl
+
+# 2. OpenAI-compatible model endpoints (api_key/api_key_env optional -> defaults to EMPTY for vLLM/SGLang)
+models:
+  prompt_model:
+    model: Qwen/Qwen2.5-72B-Instruct
+    base_url: http://127.0.0.1:8000/v1
+    # api_key_env: OPENAI_API_KEY
+    temperature: 0.9
+    max_tokens: 2048
+    workers: 8
+    rpm: 120
+    timeout: 120
+    max_retries: 3
+
+  # Optional: defaults to prompt_model when omitted
+  teacher_model:
+    model: deepseek-reasoner
+    base_url: https://api.deepseek.com/v1
+    api_key_env: DEEPSEEK_API_KEY
+    temperature: 0.6
+    max_tokens: 4096
+    workers: 8
+    rpm: 60
+
+  # Optional: used by filler.mode=interactive when no local tool_executor is set
+  # simulator_model:
+  #   model: Qwen/Qwen2.5-32B-Instruct
+  #   base_url: http://127.0.0.1:8000/v1
+
+# 3. Stage 1 — Literature-backed weighted strategy mix (or single strategy / custom .py plugin)
+strategy:
+  mix:
+    - name: self_instruct
+      weight: 0.25
+      options:
+        few_shot_k: 3
+        proposals_per_call: 3
+        with_tools: true
+    - name: evol_instruct
+      weight: 0.35
+      options:
+        rounds: 2
+        with_tools: true
+        mutations:
+          - add_constraints
+          - deepen_reasoning
+          - concretize
+          - complicate_input
+          - multi_step_tools
+    - name: persona_instruct
+      weight: 0.25
+      options:
+        few_shot_k: 2
+        proposals_per_call: 3
+        with_tools: true
+    - name: doc_to_qa
+      weight: 0.15
+      options:
+        questions_per_chunk: 3
+    # Custom .py strategy plugin example:
+    # - name: ./plugins/my_strategy.py:MyStrategy
+    #   weight: 0.10
+    #   options: {}
+
+# 4. Stage 2 — Trajectory Filler (CoT + Tool Calls filled via LLM tool calling)
+filler:
+  mode: tool_fill                      # tool_fill (default) | interactive
+  require_thinking: true               # enforce non-empty reasoning_content / <think>
+  thinking_format: reasoning_content   # reasoning_content | inline_think
+  allow_tool_calls: true
+  max_turns: 4
+  max_tool_rounds: 5
+  # tool_pool: ./seeds/tools_schema.json
+  # tool_executor: ./plugins/my_tool_exec.py:execute   # optional for mode=interactive
+  max_retries: 2
+
+# 5. Hard budget guardrails
+budget:
+  target_samples: 1000
+  max_requests: 3000
+  max_total_tokens: 10000000
+
+# 6. Export (OpenAI Messages format, ready for downstream `datautil check` & `mode: sft-recipe`)
+export:
+  format: parquet                      # parquet | jsonl
+  num_shards: 2
+  include_lineage: true
+  shuffle: false

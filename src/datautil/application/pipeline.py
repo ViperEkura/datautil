@@ -209,6 +209,16 @@ class PipelineRunner:
             result.reports["manifest"] = manifest["manifest_path"]
             result.reports["audit_report"] = manifest["audit_report_path"]
             return result
+        if isinstance(raw_cfg, dict) and raw_cfg.get("mode") == "sft-synth":
+            from datautil.conversation.synth import run_sft_synth
+
+            manifest = run_sft_synth(config_path)
+            result = OperationResult()
+            if manifest.get("train_files"):
+                result.datasets["train"] = manifest["train_files"][0]
+            result.reports["manifest"] = manifest["manifest_path"]
+            result.reports["synth_report"] = manifest["synth_report_path"]
+            return result
         planned_steps = self.plan(config_path)
         result = OperationResult()
         for step in planned_steps:
