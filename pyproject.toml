@@ -17,6 +17,8 @@ semantic = ["sentence-transformers>=3.0", "torch>=2.1"]
 datautil = "datautil.cli:main"
 
 [project.entry-points."datautil.scorer"]
+openai-judge = "datautil.conversation.judge:OpenAIJudgeScorer"
+llm-judge = "datautil.conversation.judge:OpenAIJudgeScorer"
 openai-logp = "datautil.conversation.logp:OpenAILogpScorer"
 logp = "datautil.conversation.logp:OpenAILogpScorer"
 openai-ppl = "datautil.conversation.logp:OpenAILogpScorer"

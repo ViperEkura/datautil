@@ -1,0 +1,82 @@
+version: 1
+mode: sft-recipe
+run_name: example-sft-llm-judge
+output_dir: ./build/example-sft-judge
+seed: 42
+resume: true
+
+sources:
+  - name: math_en
+    path: ./raw/math_en.jsonl
+    format: openai
+    domain: math
+    lang: en
+    priority: 10
+  - name: general_zh
+    path: ./raw/general_zh.jsonl
+    format: openai
+    domain: general_qa
+    lang: zh
+    priority: 8
+
+clean:
+  preset: sft-reasoning-clean
+
+annotate:
+  scorer:
+    backend: openai-judge
+    options:
+      # Model & OpenAI-compatible HTTP endpoint (uses openai SDK tools/function calling)
+      model: Qwen/Qwen2.5-72B-Instruct
+      base_url: http://localhost:8000/v1
+      workers: 16
+      timeout: 60
+      max_retries: 3
+      scale_min: 1
+      scale_max: 5
+      max_input_chars: 12000
+      # Optional multi-criteria weighted rubric (omit for single-score 1-5 default)
+      criteria:
+        accuracy:
+          weight: 0.45
+          description: Factual and logical correctness of the final answer
+        helpfulness:
+          weight: 0.30
+          description: Directly and completely addresses the user's intent
+        clarity:
+          weight: 0.25
+          description: Clear structure, concise reasoning, no unnecessary repetition
+      # Blend 15% structural heuristic score with 85% LLM judge score
+      blend_heuristic_weight: 0.15
+      on_error: fallback
+      # Resumable cache & reusable Parquet score artifact (compatible with external_parquet)
+      cache_path: ./build/example-sft-judge/judge_cache.jsonl
+      details_path: ./build/example-sft-judge/judge_scores.parquet
+
+dedup:
+  resolver: quality_score
+  stages:
+    - name: user_exact
+      type: exact
+      fields: [user]
+      min_chars: 20
+
+mix:
+  total_tokens: 1000000
+  max_epoch: 1.0
+  backfill: false
+  selection: quality_top
+  targets:
+    math: {en: 0.5}
+    general_qa: {zh: 0.5}
+
+export:
+  format: parquet
+  num_shards: 4
+  shuffle: true
+  val_ratio: 0.01
+
+contract:
+  fail_on_violation: true
+  max_special_token_leaks: 0
+  max_unclosed_thinking_rate: 0.0
