@@ -3,7 +3,8 @@
 Plugins can be resolved in four ways without adding heavy core dependencies:
 1. Built-in lazy factories registered in ``_REGISTRY`` (e.g. ``bge-m3``).
 2. Python package entry points under ``datautil.<kind>`` (e.g. ``datautil.embedding``,
-   ``datautil.scorer``, ``datautil.resolver``, ``datautil.synth_strategy``).
+   ``datautil.scorer``, ``datautil.resolver``, ``datautil.score_plugin``,
+   ``datautil.synth_strategy``, ``datautil.synth_filler``).
 3. Explicit dotted import paths in YAML configs (``package.module:ObjectName``).
 4. Standalone Python script paths (``path/to/plugin.py:ObjectName``).
 """
@@ -25,6 +26,7 @@ PLUGIN_GROUPS: dict[str, str] = {
     "embedding": "datautil.embedding",
     "scorer": "datautil.scorer",
     "resolver": "datautil.resolver",
+    "score_plugin": "datautil.score_plugin",
     "synth_strategy": "datautil.synth_strategy",
     "synth_filler": "datautil.synth_filler",
 }

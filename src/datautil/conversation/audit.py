@@ -113,6 +113,20 @@ def render_audit_markdown(manifest: dict[str, Any]) -> str:
             )
         lines.append("")
 
+    if manifest.get("scorer_stats"):
+        ss = manifest["scorer_stats"]
+        lines.append("## Scorer Summary")
+        lines.append(f"- **Model**: `{ss.get('model', 'unknown')}`")
+        if ss.get("mode"):
+            lines.append(f"- **Mode**: `{ss['mode']}`")
+        lines.append(
+            f"- **Scored / Cached / Errors**: `{ss.get('scored', 0):,}` / `{ss.get('cached', 0):,}` / `{ss.get('errors', 0):,}`"
+        )
+        lines.append(f"- **Mean score**: `{float(ss.get('mean_score', 0.0)):.4f}`")
+        if "mean_ppl" in ss:
+            lines.append(f"- **Mean PPL**: `{float(ss.get('mean_ppl', 0.0)):.4f}`")
+        lines.append("")
+
     if manifest.get("dedup_drops"):
         lines.append("## Deduplication Drops by Stage")
         lines.append("| Stage | Dropped |")
