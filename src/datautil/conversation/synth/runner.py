@@ -12,6 +12,7 @@ from typing import Any
 
 from datautil.common.errors import DataError
 from datautil.common.plugins import load_plugin
+from datautil.common.progress import ProgressBar
 from datautil.common.storage import output_writer
 from datautil.conversation.synth.checkpoint import SynthCheckpoint
 from datautil.conversation.synth.client import BudgetExhaustedError, BudgetTracker, OpenAIToolClient
@@ -19,6 +20,7 @@ from datautil.conversation.synth.config import StrategySpec, SynthConfig, load_s
 from datautil.conversation.synth.fillers import GeneratedSample, TrajectoryFiller, register_builtin_fillers
 from datautil.conversation.synth.seeds import SeedPool, load_seed_pool
 from datautil.conversation.synth.strategies import TaskSpec, TaskStrategy, register_builtin_strategies
+from datautil.conversation.synth.verifiers import register_builtin_verifiers
 
 
 def _load_strategy(spec: StrategySpec) -> TaskStrategy:
@@ -104,6 +106,14 @@ def _write_sharded_synth(
     return written
 
 
+def _classify_failure_reason(exc: DataError) -> str:
+    msg = str(exc)
+    for prefix in ("hygiene:", "code_lint:", "constraints:", "thinking_bounds:", "tool_schema:"):
+        if prefix in msg:
+            return prefix[:-1]
+    return exc.code or "fill_error"
+
+
 def _render_report(manifest: dict[str, Any]) -> str:
     usage = manifest["usage"]
     lines = [
@@ -115,7 +125,11 @@ def _render_report(manifest: dict[str, Any]) -> str:
         f"- **Tasks proposed**: `{manifest['tasks_proposed']}` (resumed: `{manifest['tasks_resumed']}`)",
         f"- **Proposal errors**: `{manifest['proposal_errors']}` | **Fill failures**: `{manifest['fill_failures']}`",
         f"- **Thinking samples**: `{manifest['thinking_samples']}` | **Tool-call samples**: `{manifest['tool_call_samples']}`",
-        f"- **Requests**: `{usage['requests']}` | **Prompt tokens**: `{usage['prompt_tokens']}` | **Completion tokens**: `{usage['completion_tokens']}` | **Total tokens**: `{usage['total_tokens']}`",
+        (
+            f"- **Requests**: `{usage['requests']}` | **Prompt tokens**: `{usage['prompt_tokens']}` "
+            f"(cached: `{usage.get('cached_prompt_tokens', 0)}`) | **Completion tokens**: `{usage['completion_tokens']}` "
+            f"(reasoning: `{usage.get('reasoning_tokens', 0)}`) | **Total tokens**: `{usage['total_tokens']}`"
+        ),
         f"- **Elapsed**: `{manifest['elapsed_sec']}s`",
         "",
         "## Strategy Breakdown",
@@ -125,6 +139,10 @@ def _render_report(manifest: dict[str, Any]) -> str:
     ]
     for strat, cnt in sorted(manifest["strategy_counts"].items()):
         lines.append(f"| `{strat}` | {cnt} |")
+    if manifest.get("failure_reasons"):
+        lines.extend(["", "## Failure / Verifier Rejection Breakdown", "", "| Reason | Count |", "| --- | ---: |"])
+        for reason, cnt in sorted(manifest["failure_reasons"].items(), key=lambda kv: (-kv[1], kv[0])):
+            lines.append(f"| `{reason}` | {cnt} |")
     lines.extend(["", "## Output Files", ""])
     for path in manifest["train_files"]:
         lines.append(f"- `{path}`")
@@ -152,6 +170,7 @@ class SynthRunner:
         t0 = time.monotonic()
         register_builtin_strategies()
         register_builtin_fillers()
+        register_builtin_verifiers()
 
         cfg = self.config
         pool: SeedPool = load_seed_pool(
@@ -168,14 +187,22 @@ class SynthRunner:
 
         existing_tasks = checkpoint.load_tasks() if cfg.resume else []
         existing_samples = checkpoint.load_samples() if cfg.resume else []
-        completed_task_ids = {s.task_id for s in existing_samples}
+        failed_task_ids = checkpoint.load_failed_task_ids() if cfg.resume else set()
+        completed_task_ids = {s.task_id for s in existing_samples} | failed_task_ids
         pending_tasks = [t for t in existing_tasks if t.task_id not in completed_task_ids]
+        consumed_seeds = {sid for t in existing_tasks for sid in t.seed_ids}
+        for strat in strategies:
+            marker = getattr(strat, "mark_consumed_seeds", None)
+            if callable(marker) and consumed_seeds:
+                marker(consumed_seeds)
+
         samples: list[GeneratedSample] = list(existing_samples)
         tasks_resumed = len(existing_tasks)
         samples_resumed = len(existing_samples)
         tasks_proposed_new = 0
         proposal_errors = 0
         fill_failures = 0
+        failure_reasons: Counter[str] = Counter()
         stop_reason = "target_reached"
 
         rng = random.Random(cfg.seed)
@@ -190,25 +217,42 @@ class SynthRunner:
             max_consecutive_errors = max(6, target * 2)
             consecutive_errors = 0
 
-            with checkpoint, p_client, t_client, s_client:
+            with (
+                checkpoint,
+                p_client,
+                t_client,
+                s_client,
+                ProgressBar("sft-synth", total=target, enabled=cfg.progress) as pbar,
+            ):
+                if samples:
+                    pbar.update(min(len(samples), target), note=f"resumed={len(samples):,}")
                 while len(samples) < target and not budget.is_exhausted():
                     remaining = target - len(samples)
+                    empty_proposal_rounds = 0
 
                     # Stage 1: Propose tasks when pending queue is shorter than remaining samples
                     while len(pending_tasks) < remaining and not budget.is_exhausted():
                         deficit = remaining - len(pending_tasks)
-                        n_workers = min(cfg.prompt_model.workers, max(1, deficit))
+                        # Zero-API sequential strategies can propose the full deficit in one call
+                        all_passthrough = all(getattr(st, "name", "") in {"seed_passthrough", "verifiable_if"} for st in strategies)
+                        n_workers = 1 if all_passthrough else min(cfg.prompt_model.workers, max(1, deficit))
                         if n_workers <= 1:
                             strat = rng.choices(strategies, weights=weights, k=1)[0]
                             child_rng = random.Random(rng.randrange(1 << 30))
                             try:
                                 proposed = strat.propose(pool, p_client, child_rng, deficit)
-                                consecutive_errors = 0
-                                for task in proposed:
-                                    checkpoint.append_task(task)
-                                    pending_tasks.append(task)
-                                    tasks_proposed_new += 1
-                                if not proposed:
+                                if proposed:
+                                    consecutive_errors = 0
+                                    empty_proposal_rounds = 0
+                                    for task in proposed:
+                                        checkpoint.append_task(task)
+                                        pending_tasks.append(task)
+                                        tasks_proposed_new += 1
+                                else:
+                                    empty_proposal_rounds += 1
+                                    if all_passthrough:
+                                        stop_reason = "seeds_exhausted"
+                                        break
                                     proposal_errors += 1
                                     consecutive_errors += 1
                             except BudgetExhaustedError:
@@ -237,6 +281,8 @@ class SynthRunner:
                                     except BudgetExhaustedError:
                                         hit_budget = True
                                         stop_reason = "budget_exhausted"
+                                        for pending_f in futs:
+                                            pending_f.cancel()
                                     except DataError:
                                         proposal_errors += 1
                                         consecutive_errors += 1
@@ -245,8 +291,11 @@ class SynthRunner:
                         if consecutive_errors >= max_consecutive_errors:
                             stop_reason = "max_consecutive_errors"
                             break
+                        if empty_proposal_rounds >= max(2, len(strategies) * 2):
+                            stop_reason = "seeds_exhausted"
+                            break
 
-                    if not pending_tasks or stop_reason == "max_consecutive_errors":
+                    if not pending_tasks or stop_reason in {"max_consecutive_errors", "budget_exhausted"}:
                         break
 
                     # Stage 2: Fill a wave of up to `remaining` pending tasks
@@ -265,34 +314,45 @@ class SynthRunner:
                                 checkpoint.append_sample(sample)
                                 samples.append(sample)
                                 consecutive_errors = 0
+                                pbar.update(1, note=f"ok={len(samples):,} fail={fill_failures:,}")
                             except BudgetExhaustedError:
                                 stop_reason = "budget_exhausted"
                                 break
-                            except DataError:
+                            except DataError as exc:
                                 fill_failures += 1
                                 consecutive_errors += 1
+                                failure_reasons[_classify_failure_reason(exc)] += 1
+                                checkpoint.append_failed_task(task.task_id, str(exc))
                     else:
                         child_rngs = [random.Random(rng.randrange(1 << 30)) for _ in wave]
                         with ThreadPoolExecutor(max_workers=f_workers) as ex:
-                            futs = [
-                                ex.submit(filler.fill, task, t_client, s_client, pool.tool_pool, crng)
+                            fut_to_task = {
+                                ex.submit(filler.fill, task, t_client, s_client, pool.tool_pool, crng): task
                                 for task, crng in zip(wave, child_rngs)
-                            ]
-                            for fut in as_completed(futs):
+                            }
+                            for fut in as_completed(fut_to_task):
+                                task = fut_to_task[fut]
                                 try:
                                     sample = fut.result()
                                     if len(samples) < target:
                                         checkpoint.append_sample(sample)
                                         samples.append(sample)
+                                        pbar.update(1, note=f"ok={len(samples):,} fail={fill_failures:,}")
                                     consecutive_errors = 0
                                 except BudgetExhaustedError:
                                     stop_reason = "budget_exhausted"
-                                except DataError:
+                                    for pending_f in fut_to_task:
+                                        pending_f.cancel()
+                                except DataError as exc:
                                     fill_failures += 1
                                     consecutive_errors += 1
+                                    failure_reasons[_classify_failure_reason(exc)] += 1
+                                    checkpoint.append_failed_task(task.task_id, str(exc))
 
                     if consecutive_errors >= max_consecutive_errors:
                         stop_reason = "max_consecutive_errors"
+                        break
+                    if stop_reason == "seeds_exhausted" and not pending_tasks:
                         break
 
             if len(samples) < target and budget.is_exhausted():
@@ -344,6 +404,7 @@ class SynthRunner:
             "tool_call_samples": tool_call_count,
             "proposal_errors": proposal_errors,
             "fill_failures": fill_failures,
+            "failure_reasons": dict(failure_reasons),
             "strategy_counts": dict(strategy_counts),
             "usage": budget.snapshot(),
             "elapsed_sec": round(time.monotonic() - t0, 3),

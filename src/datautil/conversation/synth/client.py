@@ -31,7 +31,9 @@ class BudgetTracker:
         self._lock = threading.Lock()
         self.requests = 0
         self.prompt_tokens = 0
+        self.cached_prompt_tokens = 0
         self.completion_tokens = 0
+        self.reasoning_tokens = 0
         self.total_tokens = 0
 
     def reserve_request(self) -> None:
@@ -54,14 +56,29 @@ class BudgetTracker:
     def record_usage(self, usage: Any) -> None:
         if usage is None:
             return
-        pt = int(getattr(usage, "prompt_tokens", None) or (usage.get("prompt_tokens", 0) if isinstance(usage, dict) else 0))
-        ct = int(getattr(usage, "completion_tokens", None) or (usage.get("completion_tokens", 0) if isinstance(usage, dict) else 0))
-        tt = int(getattr(usage, "total_tokens", None) or (usage.get("total_tokens", 0) if isinstance(usage, dict) else 0))
+
+        def _get(obj: Any, key: str, default: Any = None) -> Any:
+            if isinstance(obj, dict):
+                return obj.get(key, default)
+            return getattr(obj, key, default)
+
+        pt = int(_get(usage, "prompt_tokens") or 0)
+        ct = int(_get(usage, "completion_tokens") or 0)
+        tt = int(_get(usage, "total_tokens") or 0)
         if tt == 0 and (pt or ct):
             tt = pt + ct
+        cached = int(_get(usage, "prompt_cache_hit_tokens") or 0)
+        if cached == 0:
+            p_details = _get(usage, "prompt_tokens_details")
+            if p_details is not None:
+                cached = int(_get(p_details, "cached_tokens") or 0)
+        c_details = _get(usage, "completion_tokens_details")
+        rt = int(_get(c_details, "reasoning_tokens") or 0) if c_details is not None else 0
         with self._lock:
             self.prompt_tokens += pt
+            self.cached_prompt_tokens += cached
             self.completion_tokens += ct
+            self.reasoning_tokens += rt
             self.total_tokens += tt
 
     def is_exhausted(self) -> bool:
@@ -80,7 +97,9 @@ class BudgetTracker:
             return {
                 "requests": self.requests,
                 "prompt_tokens": self.prompt_tokens,
+                "cached_prompt_tokens": self.cached_prompt_tokens,
                 "completion_tokens": self.completion_tokens,
+                "reasoning_tokens": self.reasoning_tokens,
                 "total_tokens": self.total_tokens,
             }
 
@@ -263,6 +282,8 @@ class OpenAIToolClient:
             "tools": [tool_schema],
             "tool_choice": {"type": "function", "function": {"name": tool_name}},
         }
+        if self.config.reasoning_effort is not None:
+            body["reasoning_effort"] = self.config.reasoning_effort
         if self.config.extra_body:
             body["extra_body"] = self.config.extra_body
 
@@ -298,7 +319,7 @@ class OpenAIToolClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> AssistantTurn:
-        """Execute a native chat completion capturing reasoning_content and tool_calls."""
+        """Execute a native chat completion capturing reasoning_content/reasoning and tool_calls."""
         body: dict[str, Any] = {
             "model": self.config.model,
             "temperature": self.config.temperature if temperature is None else float(temperature),
@@ -307,17 +328,19 @@ class OpenAIToolClient:
         }
         if tools:
             body["tools"] = list(tools)
+        if self.config.reasoning_effort is not None:
+            body["reasoning_effort"] = self.config.reasoning_effort
         if self.config.extra_body:
             body["extra_body"] = self.config.extra_body
 
         resp = self._create_raw(body)
         msg = resp.choices[0].message
-        raw_content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
-        raw_reason = (
-            msg.get("reasoning_content")
-            if isinstance(msg, dict)
-            else getattr(msg, "reasoning_content", None)
-        )
+        if isinstance(msg, dict):
+            raw_content = msg.get("content")
+            raw_reason = msg.get("reasoning_content") or msg.get("reasoning")
+        else:
+            raw_content = getattr(msg, "content", None)
+            raw_reason = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
         content, reasoning = split_reasoning_and_content(raw_content, raw_reason)
         calls = tuple(_extract_tool_calls(msg))
         return AssistantTurn(content=content, reasoning_content=reasoning, tool_calls=calls)

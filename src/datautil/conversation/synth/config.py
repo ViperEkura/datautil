@@ -39,10 +39,41 @@ _TOP_KEYS = frozenset(
 )
 _SEED_KEYS = frozenset({"name", "path", "kind", "format", "domain", "lang", "chunk_chars", "overlap_chars", "max_items"})
 _MODEL_KEYS = frozenset(
-    {"model", "base_url", "api_key", "api_key_env", "temperature", "max_tokens", "workers", "rpm", "timeout", "max_retries", "retry_backoff", "extra_body"}
+    {
+        "model",
+        "base_url",
+        "api_key",
+        "api_key_env",
+        "temperature",
+        "max_tokens",
+        "reasoning_effort",
+        "workers",
+        "rpm",
+        "timeout",
+        "max_retries",
+        "retry_backoff",
+        "extra_body",
+    }
 )
 _FILLER_KEYS = frozenset(
-    {"mode", "require_thinking", "thinking_format", "allow_tool_calls", "max_turns", "max_tool_rounds", "tool_pool", "tool_executor", "system_prompt", "max_retries", "plugin", "options"}
+    {
+        "mode",
+        "require_thinking",
+        "forbid_thinking",
+        "thinking_format",
+        "allow_tool_calls",
+        "max_turns",
+        "multi_turn",
+        "max_tool_rounds",
+        "max_source_chars",
+        "tool_pool",
+        "tool_executor",
+        "system_prompt",
+        "max_retries",
+        "plugin",
+        "options",
+        "verifiers",
+    }
 )
 _BUDGET_KEYS = frozenset({"target_samples", "max_requests", "max_total_tokens"})
 _EXPORT_KEYS = frozenset({"format", "num_shards", "include_lineage", "shuffle"})
@@ -80,6 +111,7 @@ class ModelEndpointConfig:
     api_key_env: str | None = None
     temperature: float = 0.7
     max_tokens: int = 2048
+    reasoning_effort: str | None = None
     workers: int = 8
     rpm: float | None = None
     timeout: float = 120.0
@@ -96,19 +128,29 @@ class StrategySpec:
 
 
 @dataclass(frozen=True)
+class VerifierSpec:
+    name: str
+    options: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class FillerConfig:
     mode: str = "tool_fill"
     require_thinking: bool = True
+    forbid_thinking: bool = False
     thinking_format: str = "reasoning_content"
     allow_tool_calls: bool = True
     max_turns: int = 4
+    multi_turn: bool = False
     max_tool_rounds: int = 5
+    max_source_chars: int = 8000
     tool_pool: Path | None = None
     tool_executor: str | None = None
     system_prompt: str | None = None
     max_retries: int = 2
     plugin: str | None = None
     options: dict[str, Any] | None = None
+    verifiers: tuple[VerifierSpec, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -174,6 +216,9 @@ def _parse_model(raw: Any, loc: str) -> ModelEndpointConfig:
         api_key_env=str(raw["api_key_env"]).strip() if raw.get("api_key_env") else None,
         temperature=float(raw.get("temperature", 0.7)),
         max_tokens=max_tokens,
+        reasoning_effort=(
+            str(raw["reasoning_effort"]).strip() if raw.get("reasoning_effort") is not None else None
+        ),
         workers=workers,
         rpm=rpm,
         timeout=float(raw.get("timeout", 120.0)),
@@ -181,6 +226,28 @@ def _parse_model(raw: Any, loc: str) -> ModelEndpointConfig:
         retry_backoff=float(raw.get("retry_backoff", 1.0)),
         extra_body=dict(raw["extra_body"]) if isinstance(raw.get("extra_body"), dict) else None,
     )
+
+
+def _parse_verifiers(raw: Any, base_dir: Path) -> tuple[VerifierSpec, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise DataError("invalid_synth_config", "filler.verifiers must be a list", "filler.verifiers")
+    parsed: list[VerifierSpec] = []
+    for idx, entry in enumerate(raw):
+        loc = f"filler.verifiers[{idx}]"
+        if isinstance(entry, str) and entry.strip():
+            parsed.append(VerifierSpec(name=resolve_script_spec_path(entry.strip(), base_dir), options={}))
+        elif isinstance(entry, dict):
+            _check_unknown(entry, frozenset({"name", "options"}), loc)
+            name = entry.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise DataError("invalid_synth_config", f"{loc}.name must be a nonempty string", loc)
+            opts = dict(entry.get("options") or {})
+            parsed.append(VerifierSpec(name=resolve_script_spec_path(name.strip(), base_dir), options=opts))
+        else:
+            raise DataError("invalid_synth_config", f"{loc} must be a verifier name or mapping", loc)
+    return tuple(parsed)
 
 
 def _parse_strategies(raw: Any, base_dir: Path) -> tuple[StrategySpec, ...]:
@@ -280,14 +347,18 @@ def parse_synth_config(raw: Any, base_dir: Path, source: str = "sft-synth") -> S
     if not isinstance(models_raw, dict):
         raise DataError("invalid_synth_config", "models mapping is required", "models")
     _check_unknown(models_raw, frozenset({"prompt_model", "teacher_model", "simulator_model"}), "models")
-    if "prompt_model" not in models_raw:
-        raise DataError("invalid_synth_config", "models.prompt_model is required", "models")
-    prompt_model = _parse_model(models_raw["prompt_model"], "models.prompt_model")
-    teacher_model = (
-        _parse_model(models_raw["teacher_model"], "models.teacher_model")
-        if "teacher_model" in models_raw
-        else prompt_model
-    )
+    if "prompt_model" not in models_raw and "teacher_model" not in models_raw:
+        raise DataError("invalid_synth_config", "models.prompt_model or models.teacher_model is required", "models")
+    if "prompt_model" in models_raw:
+        prompt_model = _parse_model(models_raw["prompt_model"], "models.prompt_model")
+        teacher_model = (
+            _parse_model(models_raw["teacher_model"], "models.teacher_model")
+            if "teacher_model" in models_raw
+            else prompt_model
+        )
+    else:
+        teacher_model = _parse_model(models_raw["teacher_model"], "models.teacher_model")
+        prompt_model = teacher_model
     simulator_model = (
         _parse_model(models_raw["simulator_model"], "models.simulator_model")
         if "simulator_model" in models_raw
@@ -304,6 +375,10 @@ def parse_synth_config(raw: Any, base_dir: Path, source: str = "sft-synth") -> S
     think_fmt = str(filler_raw.get("thinking_format", "reasoning_content")).strip().lower()
     if think_fmt not in VALID_THINKING_FORMATS:
         raise DataError("invalid_synth_config", f"filler.thinking_format must be one of {sorted(VALID_THINKING_FORMATS)}", "filler")
+    require_thinking = bool(filler_raw.get("require_thinking", True))
+    forbid_thinking = bool(filler_raw.get("forbid_thinking", False))
+    if require_thinking and forbid_thinking:
+        raise DataError("invalid_synth_config", "filler cannot set both require_thinking=true and forbid_thinking=true", "filler")
     tool_pool = _resolve_path(base_dir, str(filler_raw["tool_pool"])) if filler_raw.get("tool_pool") else None
     tool_exec = (
         resolve_script_spec_path(str(filler_raw["tool_executor"]), base_dir)
@@ -315,19 +390,24 @@ def parse_synth_config(raw: Any, base_dir: Path, source: str = "sft-synth") -> S
         if filler_raw.get("plugin")
         else None
     )
+    verifiers = _parse_verifiers(filler_raw.get("verifiers"), base_dir)
     filler = FillerConfig(
         mode=f_mode,
-        require_thinking=bool(filler_raw.get("require_thinking", True)),
+        require_thinking=require_thinking,
+        forbid_thinking=forbid_thinking,
         thinking_format=think_fmt,
         allow_tool_calls=bool(filler_raw.get("allow_tool_calls", True)),
         max_turns=max(1, int(filler_raw.get("max_turns", 4))),
+        multi_turn=bool(filler_raw.get("multi_turn", False)),
         max_tool_rounds=max(1, int(filler_raw.get("max_tool_rounds", 5))),
+        max_source_chars=max(200, int(filler_raw.get("max_source_chars", 8000))),
         tool_pool=tool_pool,
         tool_executor=tool_exec,
         system_prompt=str(filler_raw["system_prompt"]) if filler_raw.get("system_prompt") else None,
         max_retries=max(0, int(filler_raw.get("max_retries", 2))),
         plugin=filler_plugin,
         options=dict(filler_raw["options"]) if isinstance(filler_raw.get("options"), dict) else None,
+        verifiers=verifiers,
     )
 
     budget_raw = raw.get("budget")
@@ -368,7 +448,14 @@ def parse_synth_config(raw: Any, base_dir: Path, source: str = "sft-synth") -> S
             "prompt_model": prompt_model.model,
             "teacher_model": teacher_model.model,
             "strategies": [(st.name, st.weight, st.options) for st in strategies],
-            "filler": (filler.mode, filler.require_thinking, filler.allow_tool_calls, filler.thinking_format),
+            "filler": (
+                filler.mode,
+                filler.require_thinking,
+                filler.forbid_thinking,
+                filler.allow_tool_calls,
+                filler.thinking_format,
+                [(v.name, v.options) for v in filler.verifiers],
+            ),
             "seed": int(raw.get("seed", 42)),
         },
         sort_keys=True,

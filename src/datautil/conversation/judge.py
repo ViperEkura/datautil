@@ -19,6 +19,7 @@ from datautil.common.progress import ProgressBar
 from datautil.conversation._judge_helpers import (
     DEFAULT_CRITERIA_PROMPT,
     DEFAULT_JUDGE_FIELDS,
+    DEFAULT_LOGPROB_SCORE_PROMPT,
     DEFAULT_SINGLE_SCORE_PROMPT,
     DETAILS_PARQUET_SCHEMA,
     JudgeResult,
@@ -27,6 +28,7 @@ from datautil.conversation._judge_helpers import (
     normalize_score,
     parse_criteria,
     parse_judge_response,
+    parse_logprob_score,
     truncate_text,
     write_judge_details,
 )
@@ -36,6 +38,7 @@ from datautil.conversation.text import project_record_text, resolve_fields
 __all__ = [
     "DEFAULT_CRITERIA_PROMPT",
     "DEFAULT_JUDGE_FIELDS",
+    "DEFAULT_LOGPROB_SCORE_PROMPT",
     "DEFAULT_SINGLE_SCORE_PROMPT",
     "DETAILS_PARQUET_SCHEMA",
     "JudgeResult",
@@ -43,11 +46,12 @@ __all__ = [
     "build_judge_tool_schema",
     "normalize_score",
     "parse_judge_response",
+    "parse_logprob_score",
 ]
 
 
 class OpenAIJudgeScorer:
-    """LLM-as-a-Judge scorer using OpenAI ``/chat/completions`` function calling (``tools``).
+    """LLM-as-a-Judge scorer supporting tool-call JSON scoring and 1-token logprob expected-value scoring.
 
     Registered as built-in ``scorer`` plugins ``openai-judge`` and ``llm-judge``.
     """
@@ -83,6 +87,7 @@ class OpenAIJudgeScorer:
         base_url: str | None = None,
         api_key: str | None = None,
         api_key_env: str | None = None,
+        scoring_mode: str = "tool",
         prompt: str | None = None,
         prompt_file: str | None = None,
         criteria: dict[str, Any] | None = None,
@@ -94,6 +99,9 @@ class OpenAIJudgeScorer:
         include_metadata: bool = True,
         temperature: float = 0.0,
         max_tokens: int = 256,
+        reasoning_effort: str | None = None,
+        top_logprobs: int = 10,
+        min_logprob_mass: float = 0.25,
         tool_name: str = "submit_judge_score",
         tool_description: str | None = None,
         extra_body: dict[str, Any] | None = None,
@@ -138,6 +146,9 @@ class OpenAIJudgeScorer:
         else:
             self._api_key = None
 
+        resolved_scoring_mode = str(scoring_mode).strip().lower()
+        if resolved_scoring_mode not in {"tool", "logprob"}:
+            raise DataError("invalid_judge_config", f"scoring_mode must be 'tool' or 'logprob', got {scoring_mode!r}")
         if not isinstance(tool_name, str) or not tool_name.strip():
             raise DataError("invalid_judge_config", "tool_name must be a nonempty string")
         if scale_max <= scale_min:
@@ -151,6 +162,7 @@ class OpenAIJudgeScorer:
         if fallback_score is not None and not (0.0 <= float(fallback_score) <= 1.0):
             raise DataError("invalid_judge_config", "fallback_score must be in [0.0, 1.0]")
 
+        self.scoring_mode = resolved_scoring_mode
         self.tool_name = tool_name.strip()
         self.tool_description = str(tool_description).strip() if tool_description else None
         self.scale_min = float(scale_min)
@@ -163,7 +175,10 @@ class OpenAIJudgeScorer:
         self.max_input_chars = int(max_input_chars)
         self.include_metadata = bool(include_metadata)
         self.temperature = float(temperature)
-        self.max_tokens = int(max_tokens)
+        self.max_tokens = 1 if self.scoring_mode == "logprob" else int(max_tokens)
+        self.reasoning_effort = str(reasoning_effort).strip() if reasoning_effort is not None else None
+        self.top_logprobs = max(1, min(20, int(top_logprobs)))
+        self.min_logprob_mass = float(min_logprob_mass)
         self.extra_body = dict(extra_body) if extra_body else None
         self.timeout = float(timeout)
         self.max_retries = int(max_retries)
@@ -199,12 +214,13 @@ class OpenAIJudgeScorer:
         rubric_payload = json.dumps(
             {
                 "model": self.model,
+                "scoring_mode": self.scoring_mode,
                 "prompt": self.system_prompt,
                 "criteria": self.criteria,
                 "scale_min": self.scale_min,
                 "scale_max": self.scale_max,
                 "fields": list(self.fields),
-                "tool_schema": self.tool_schema,
+                "tool_schema": self.tool_schema if self.scoring_mode == "tool" else None,
             },
             sort_keys=True,
             ensure_ascii=False,
@@ -215,6 +231,11 @@ class OpenAIJudgeScorer:
         self.last_stats: dict[str, Any] = {}
 
     def _build_default_prompt(self) -> str:
+        if self.scoring_mode == "logprob":
+            return DEFAULT_LOGPROB_SCORE_PROMPT.format(
+                scale_min=self.scale_min,
+                scale_max=self.scale_max,
+            )
         if not self.criteria:
             return DEFAULT_SINGLE_SCORE_PROMPT.format(
                 tool_name=self.tool_name,
@@ -241,7 +262,8 @@ class OpenAIJudgeScorer:
                 if val:
                     header_parts.append(f"{key}={val}")
         prefix = f"[metadata: {', '.join(header_parts)}]\n" if header_parts else ""
-        return truncate_text(prefix + body, self.max_input_chars)
+        rendered = truncate_text(prefix + body, self.max_input_chars)
+        return f"{rendered}\n\nScore:" if self.scoring_mode == "logprob" else rendered
 
     def _cache_key(self, rendered: str) -> str:
         blob = f"{self.rubric_hash}\n{rendered}".encode("utf-8")
@@ -278,12 +300,15 @@ class OpenAIJudgeScorer:
                 {"role": "system", "content": self.system_prompt},
                 {"role": "user", "content": rendered},
             ],
-            "tools": [self.tool_schema],
-            "tool_choice": {
-                "type": "function",
-                "function": {"name": self.tool_name},
-            },
         }
+        if self.scoring_mode == "logprob":
+            body["logprobs"] = True
+            body["top_logprobs"] = self.top_logprobs
+        else:
+            body["tools"] = [self.tool_schema]
+            body["tool_choice"] = {"type": "function", "function": {"name": self.tool_name}}
+        if self.reasoning_effort is not None:
+            body["reasoning_effort"] = self.reasoning_effort
         if self.extra_body:
             body["extra_body"] = self.extra_body
 
@@ -291,7 +316,15 @@ class OpenAIJudgeScorer:
         while True:
             try:
                 response = client.chat.completions.create(**body)
-                message = response.choices[0].message
+                choice = response.choices[0]
+                if self.scoring_mode == "logprob":
+                    return parse_logprob_score(
+                        choice,
+                        scale_min=self.scale_min,
+                        scale_max=self.scale_max,
+                        min_prob_mass=self.min_logprob_mass,
+                    )
+                message = choice.message
                 payload = extract_tool_call_payload(message, self.tool_name)
                 if not payload:
                     payload = (
