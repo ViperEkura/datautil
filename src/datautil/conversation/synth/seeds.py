@@ -171,6 +171,11 @@ def _load_prompts(src: SeedSourceConfig) -> list[SeedItem]:
                     continue
                 rid = str(row.get("id") or f"{fpath.name}:{idx}")
                 raw_tools = row.get("tools")
+                extra_meta = {
+                    k: v
+                    for k, v in row.items()
+                    if k not in {"id", "prompt", "question", "instruction", "text", "response", "answer", "tools", "domain", "lang"}
+                }
                 items.append(
                     SeedItem(
                         seed_id=f"{src.name}:{rid}",
@@ -182,6 +187,7 @@ def _load_prompts(src: SeedSourceConfig) -> list[SeedItem]:
                         response=str(row.get("response") or row.get("answer") or "").strip(),
                         text=txt,
                         tools=tuple(raw_tools) if isinstance(raw_tools, list) else (),
+                        metadata=extra_meta,
                     )
                 )
     return items

@@ -1,8 +1,7 @@
-"""Trajectory fillers (tool_fill & interactive) with CoT + tool-call structural validation."""
+"""Trajectory fillers (tool_fill & interactive) with CoT, tool-call, and pluggable verifier validation."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
 import random
 from typing import Any, Callable, Protocol, Sequence
@@ -10,125 +9,29 @@ import uuid
 
 from datautil.common.errors import DataError
 from datautil.common.plugins import register_plugin, resolve_plugin_factory
-from datautil.conversation.synth.client import OpenAIToolClient, split_reasoning_and_content
+from datautil.conversation.synth._filler_schema import (
+    SUBMIT_SFT_SAMPLE_TOOL,
+    SUBMIT_TOOL_OUTPUT_TOOL,
+    GeneratedSample,
+    build_lineage,
+    normalize_messages,
+    select_active_tools,
+    validate_generated_sample,
+)
+from datautil.conversation.synth.client import OpenAIToolClient
 from datautil.conversation.synth.config import FillerConfig
 from datautil.conversation.synth.strategies import TaskSpec, normalize_tool_schema
 
-_VALID_ROLES = frozenset({"system", "user", "assistant", "tool"})
-
-SUBMIT_SFT_SAMPLE_TOOL: dict[str, Any] = {
-    "type": "function",
-    "function": {
-        "name": "submit_sft_sample",
-        "description": (
-            "Submit a complete, valid OpenAI-Messages SFT trajectory including thinking "
-            "(reasoning_content), optional multi-step tool_calls and matching tool responses, "
-            "and a final assistant answer."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "tools": {
-                    "type": "array",
-                    "description": "OpenAI function tool schemas referenced by any assistant tool_calls.",
-                    "items": {"type": "object"},
-                },
-                "messages": {
-                    "type": "array",
-                    "minItems": 2,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "role": {"type": "string", "enum": ["system", "user", "assistant", "tool"]},
-                            "content": {"type": "string"},
-                            "reasoning_content": {
-                                "type": "string",
-                                "description": "Internal chain-of-thought reasoning for assistant turns.",
-                            },
-                            "tool_calls": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "id": {"type": "string"},
-                                        "type": {"type": "string", "enum": ["function"]},
-                                        "function": {
-                                            "type": "object",
-                                            "properties": {
-                                                "name": {"type": "string"},
-                                                "arguments": {"type": "string"},
-                                            },
-                                            "required": ["name", "arguments"],
-                                        },
-                                    },
-                                    "required": ["id", "function"],
-                                },
-                            },
-                            "tool_call_id": {"type": "string"},
-                            "name": {"type": "string"},
-                        },
-                        "required": ["role"],
-                    },
-                },
-            },
-            "required": ["messages"],
-        },
-    },
-}
-
-SUBMIT_TOOL_OUTPUT_TOOL: dict[str, Any] = {
-    "type": "function",
-    "function": {
-        "name": "submit_tool_output",
-        "description": "Return a realistic simulated tool execution output as a JSON string or text.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "output": {"type": "string", "description": "Tool execution result payload."},
-                "is_error": {"type": "boolean"},
-            },
-            "required": ["output"],
-        },
-    },
-}
-
-
-@dataclass(frozen=True)
-class GeneratedSample:
-    """Validated synthetic OpenAI-Messages sample ready for export."""
-
-    sample_id: str
-    task_id: str
-    messages: tuple[dict[str, Any], ...]
-    tools: tuple[dict[str, Any], ...] = ()
-    lineage: dict[str, Any] = field(default_factory=dict)
-
-    def to_record(self, *, include_lineage: bool = True) -> dict[str, Any]:
-        rec: dict[str, Any] = {"id": self.sample_id, "messages": [dict(m) for m in self.messages]}
-        if self.tools:
-            rec["tools"] = [dict(t) for t in self.tools]
-        if include_lineage and self.lineage:
-            rec["_lineage"] = dict(self.lineage)
-        return rec
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "sample_id": self.sample_id,
-            "task_id": self.task_id,
-            "messages": [dict(m) for m in self.messages],
-            "tools": [dict(t) for t in self.tools],
-            "lineage": dict(self.lineage),
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "GeneratedSample":
-        return cls(
-            sample_id=str(data["sample_id"]),
-            task_id=str(data["task_id"]),
-            messages=tuple(dict(m) for m in (data.get("messages") or ())),
-            tools=tuple(dict(t) for t in (data.get("tools") or ())),
-            lineage=dict(data.get("lineage") or {}),
-        )
+__all__ = [
+    "GeneratedSample",
+    "InteractiveToolFiller",
+    "SUBMIT_SFT_SAMPLE_TOOL",
+    "SUBMIT_TOOL_OUTPUT_TOOL",
+    "ToolFillFiller",
+    "TrajectoryFiller",
+    "register_builtin_fillers",
+    "validate_generated_sample",
+]
 
 
 class TrajectoryFiller(Protocol):
@@ -146,179 +49,16 @@ class TrajectoryFiller(Protocol):
     ) -> GeneratedSample: ...
 
 
-def _normalize_tool_call_entry(raw: Any, idx: int) -> dict[str, Any] | None:
-    if not isinstance(raw, dict):
-        return None
-    fn = raw.get("function") if isinstance(raw.get("function"), dict) else raw
-    name = fn.get("name")
-    if not isinstance(name, str) or not name.strip():
-        return None
-    args = fn.get("arguments")
-    if isinstance(args, dict):
-        args_str = json.dumps(args, ensure_ascii=False)
-    elif isinstance(args, str):
-        args_str = args.strip() or "{}"
-    else:
-        args_str = "{}"
-    call_id = str(raw.get("id") or f"call_{idx + 1}").strip()
-    return {
-        "id": call_id,
-        "type": "function",
-        "function": {"name": name.strip(), "arguments": args_str},
-    }
-
-
-def _normalize_messages(
-    raw_messages: Sequence[Any], *, thinking_format: str
-) -> list[dict[str, Any]]:
-    normalized: list[dict[str, Any]] = []
-    for item in raw_messages:
-        if not isinstance(item, dict):
-            continue
-        role = str(item.get("role") or "").strip().lower()
-        content = "" if item.get("content") is None else str(item.get("content"))
-        msg: dict[str, Any] = {"role": role, "content": content}
-        if role == "assistant":
-            clean_content, reasoning = split_reasoning_and_content(
-                content,
-                str(item["reasoning_content"]) if item.get("reasoning_content") is not None else None,
-            )
-            if thinking_format == "inline_think":
-                msg["content"] = f"<think>\n{reasoning}\n</think>\n\n{clean_content}".strip() if reasoning else clean_content
-            else:
-                msg["content"] = clean_content
-                if reasoning:
-                    msg["reasoning_content"] = reasoning
-            raw_calls = item.get("tool_calls")
-            if isinstance(raw_calls, list) and raw_calls:
-                calls = [
-                    c for i, rc in enumerate(raw_calls) if (c := _normalize_tool_call_entry(rc, i)) is not None
-                ]
-                if calls:
-                    msg["tool_calls"] = calls
-        elif role == "tool":
-            if item.get("tool_call_id") is not None:
-                msg["tool_call_id"] = str(item["tool_call_id"]).strip()
-            if item.get("name") is not None:
-                msg["name"] = str(item["name"]).strip()
-        normalized.append(msg)
-    return normalized
-
-
-def validate_generated_sample(
+def _run_verifiers(
+    verifiers: Sequence[Any],
+    task: TaskSpec,
     messages: Sequence[dict[str, Any]],
     tools: Sequence[dict[str, Any]],
-    *,
-    require_thinking: bool,
-    allow_tool_calls: bool,
-    thinking_format: str = "reasoning_content",
 ) -> list[str]:
-    """Perform strict schema-level validation of generated OpenAI messages (no quality scoring)."""
-    errors: list[str] = []
-    if not messages:
-        return ["messages array is empty"]
-
-    declared_tools = {
-        str(t["function"]["name"])
-        for t in tools
-        if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
-    }
-    has_user = False
-    has_thinking = False
-    pending_call_ids: dict[str, str] = {}
-
-    for idx, msg in enumerate(messages):
-        role = msg.get("role")
-        if role not in _VALID_ROLES:
-            errors.append(f"messages[{idx}]: invalid role {role!r}")
-            continue
-        if role == "user" and str(msg.get("content") or "").strip():
-            has_user = True
-
-        if pending_call_ids and role != "tool":
-            errors.append(
-                f"messages[{idx}]: unresolved tool_call_id(s) {sorted(pending_call_ids)} before role={role!r}"
-            )
-            pending_call_ids.clear()
-
-        if role == "assistant":
-            rc = str(msg.get("reasoning_content") or "").strip()
-            content = str(msg.get("content") or "")
-            if rc or (thinking_format == "inline_think" and "<think>" in content.lower() and "</think>" in content.lower()):
-                has_thinking = True
-            calls = msg.get("tool_calls") or []
-            if calls:
-                if not allow_tool_calls:
-                    errors.append(f"messages[{idx}]: tool_calls emitted while allow_tool_calls=false")
-                for c_idx, call in enumerate(calls):
-                    cid = str(call.get("id") or "").strip()
-                    fn = call.get("function") or {}
-                    fname = str(fn.get("name") or "").strip()
-                    fargs = fn.get("arguments")
-                    if not cid or not fname:
-                        errors.append(f"messages[{idx}].tool_calls[{c_idx}]: missing id or function.name")
-                        continue
-                    if declared_tools and fname not in declared_tools:
-                        errors.append(
-                            f"messages[{idx}].tool_calls[{c_idx}]: undeclared tool {fname!r} (declared={sorted(declared_tools)})"
-                        )
-                    if not isinstance(fargs, str):
-                        errors.append(f"messages[{idx}].tool_calls[{c_idx}]: arguments must be JSON string")
-                    else:
-                        try:
-                            parsed = json.loads(fargs)
-                            if not isinstance(parsed, dict):
-                                errors.append(f"messages[{idx}].tool_calls[{c_idx}]: arguments must decode to JSON object")
-                        except json.JSONDecodeError as exc:
-                            errors.append(f"messages[{idx}].tool_calls[{c_idx}]: invalid JSON arguments ({exc})")
-                    pending_call_ids[cid] = fname
-        elif role == "tool":
-            if not allow_tool_calls:
-                errors.append(f"messages[{idx}]: tool role emitted while allow_tool_calls=false")
-            tcid = str(msg.get("tool_call_id") or "").strip()
-            if not tcid or tcid not in pending_call_ids:
-                errors.append(f"messages[{idx}]: tool_call_id {tcid!r} does not match any pending assistant tool_call")
-            else:
-                pending_call_ids.pop(tcid)
-
-    if pending_call_ids:
-        errors.append(f"Unresolved tool_call_id(s) at end of trajectory: {sorted(pending_call_ids)}")
-    if not has_user:
-        errors.append("Trajectory must contain at least one nonempty user message")
-    last = messages[-1]
-    if last.get("role") != "assistant" or not str(last.get("content") or "").strip() or last.get("tool_calls"):
-        errors.append("Final message must be an assistant turn with nonempty content and no pending tool_calls")
-    if require_thinking and not has_thinking:
-        errors.append("require_thinking=true but no assistant turn contains reasoning_content/<think>")
-    return errors
-
-
-def _build_lineage(task: TaskSpec, filler_mode: str, teacher_model: str, prompt_model: str) -> dict[str, Any]:
-    return {
-        "strategy": task.strategy,
-        "filler_mode": filler_mode,
-        "prompt_model": prompt_model,
-        "teacher_model": teacher_model,
-        "seed_ids": list(task.seed_ids),
-        "evol_depth": task.evol_depth,
-        "persona": task.persona or "",
-        "domain": task.domain,
-        "lang": task.lang,
-        "difficulty": task.difficulty,
-    }
-
-
-def _select_active_tools(
-    task: TaskSpec, tool_pool: Sequence[dict[str, Any]], allow_tool_calls: bool, rng: random.Random
-) -> list[dict[str, Any]]:
-    if not allow_tool_calls:
-        return []
-    if task.tools:
-        return [nt for t in task.tools if (nt := normalize_tool_schema(t)) is not None]
-    if tool_pool:
-        k = min(len(tool_pool), max(1, rng.randint(1, min(4, len(tool_pool)))))
-        return [nt for t in rng.sample(list(tool_pool), k) if (nt := normalize_tool_schema(t)) is not None]
-    return []
+    errs: list[str] = []
+    for verifier in verifiers:
+        errs.extend(verifier.verify(task, messages, tools))
+    return errs
 
 
 class ToolFillFiller:
@@ -327,8 +67,11 @@ class ToolFillFiller:
     name = "tool_fill"
 
     def __init__(self, config: FillerConfig, *, prompt_model_name: str = "") -> None:
+        from datautil.conversation.synth.verifiers import load_verifiers
+
         self.config = config
         self.prompt_model_name = prompt_model_name
+        self._verifiers = load_verifiers(config.verifiers)
 
     def fill(
         self,
@@ -339,7 +82,7 @@ class ToolFillFiller:
         rng: random.Random,
     ) -> GeneratedSample:
         del simulator_client
-        active_tools = _select_active_tools(task, tool_pool, self.config.allow_tool_calls, rng)
+        active_tools = select_active_tools(task, tool_pool, self.config.allow_tool_calls, rng)
         sys_prompt = task.system_prompt or self.config.system_prompt
         source_text = str(task.metadata.get("source_text") or "").strip()
 
@@ -351,11 +94,13 @@ class ToolFillFiller:
             requirements.append(
                 "Every assistant turn MUST include clear, step-by-step reasoning in `reasoning_content`."
             )
+        elif self.config.forbid_thinking:
+            requirements.append("Do NOT emit `reasoning_content` or `<think>` tags; answer directly.")
         if self.config.allow_tool_calls:
             if active_tools:
                 requirements.append(
                     "Use the provided tools via `tool_calls` (with valid JSON object string `arguments`), "
-                    "follow each assistant tool-calling turn immediately with matching `role: \"tool\"` responses "
+                    'follow each assistant tool-calling turn immediately with matching `role: "tool"` responses '
                     "having identical `tool_call_id`, and end with a final assistant answer."
                 )
             else:
@@ -370,7 +115,7 @@ class ToolFillFiller:
 
         user_parts = [f"Task prompt:\n{task.user_prompt}"]
         if source_text:
-            user_parts.append(f"Grounded source passage:\n{source_text[:4000]}")
+            user_parts.append(f"Grounded source passage:\n{source_text[: self.config.max_source_chars]}")
         if active_tools:
             user_parts.append(f"Provided tools:\n{json.dumps(active_tools, ensure_ascii=False)}")
         user_parts.append("Requirements:\n- " + "\n- ".join(requirements))
@@ -392,28 +137,29 @@ class ToolFillFiller:
                 convo, tool_schema=SUBMIT_SFT_SAMPLE_TOOL, tool_name="submit_sft_sample"
             )
             raw_tools = payload.get("tools")
-            sample_tools = [
-                nt for t in raw_tools if (nt := normalize_tool_schema(t)) is not None
-            ] if isinstance(raw_tools, list) and raw_tools else list(active_tools)
-            messages = _normalize_messages(
-                payload.get("messages") or [], thinking_format=self.config.thinking_format
+            sample_tools = (
+                [nt for t in raw_tools if (nt := normalize_tool_schema(t)) is not None]
+                if isinstance(raw_tools, list) and raw_tools
+                else list(active_tools)
             )
+            messages = normalize_messages(payload.get("messages") or [], thinking_format=self.config.thinking_format)
             errors = validate_generated_sample(
                 messages,
                 sample_tools,
                 require_thinking=self.config.require_thinking,
                 allow_tool_calls=self.config.allow_tool_calls,
                 thinking_format=self.config.thinking_format,
+                forbid_thinking=self.config.forbid_thinking,
             )
+            if not errors and self._verifiers:
+                errors = _run_verifiers(self._verifiers, task, messages, sample_tools)
             if not errors:
                 return GeneratedSample(
                     sample_id=f"syn_{uuid.uuid4().hex[:12]}",
                     task_id=task.task_id,
                     messages=tuple(messages),
                     tools=tuple(sample_tools),
-                    lineage=_build_lineage(
-                        task, self.name, teacher_client.config.model, self.prompt_model_name
-                    ),
+                    lineage=build_lineage(task, self.name, teacher_client.config.model, self.prompt_model_name),
                 )
             last_errors = errors
             if attempt < self.config.max_retries:
@@ -421,7 +167,7 @@ class ToolFillFiller:
                     {
                         "role": "user",
                         "content": (
-                            "Your previous submit_sft_sample output failed structural validation:\n- "
+                            "Your previous submit_sft_sample output failed validation:\n- "
                             + "\n- ".join(errors)
                             + "\nFix all issues and call submit_sft_sample again."
                         ),
@@ -434,13 +180,16 @@ class ToolFillFiller:
 
 
 class InteractiveToolFiller:
-    """Native multi-turn rollout: teacher model emits reasoning + tool_calls; simulator/executor answers tools."""
+    """Native multi-turn rollout: teacher emits reasoning + tool_calls; simulator/executor answers tools & follow-ups."""
 
     name = "interactive"
 
     def __init__(self, config: FillerConfig, *, prompt_model_name: str = "") -> None:
+        from datautil.conversation.synth.verifiers import load_verifiers
+
         self.config = config
         self.prompt_model_name = prompt_model_name
+        self._verifiers = load_verifiers(config.verifiers)
         self._executor: Callable[..., Any] | None = (
             resolve_plugin_factory("synth_filler", config.tool_executor, default_script_attr="execute")
             if config.tool_executor
@@ -454,8 +203,7 @@ class InteractiveToolFiller:
         task: TaskSpec,
         simulator_client: OpenAIToolClient,
     ) -> str:
-        name = call["name"]
-        args_str = call["arguments"]
+        name, args_str = call["name"], call["arguments"]
         if self._executor is not None:
             parsed_args = json.loads(args_str) if args_str else {}
             out = self._executor(name, parsed_args)
@@ -482,6 +230,70 @@ class InteractiveToolFiller:
         )
         return str(res.get("output") or "{}")
 
+    def _run_assistant_turn(
+        self,
+        messages: list[dict[str, Any]],
+        active_tools: list[dict[str, Any]],
+        task: TaskSpec,
+        teacher_client: OpenAIToolClient,
+        simulator_client: OpenAIToolClient,
+    ) -> None:
+        for _round in range(self.config.max_tool_rounds):
+            api_msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
+            turn = teacher_client.chat_completion(
+                api_msgs, tools=active_tools if (self.config.allow_tool_calls and active_tools) else None
+            )
+            asst_msg: dict[str, Any] = {"role": "assistant", "content": turn.content}
+            if turn.reasoning_content:
+                asst_msg["reasoning_content"] = turn.reasoning_content
+            if turn.tool_calls and self.config.allow_tool_calls:
+                asst_msg["tool_calls"] = [
+                    {
+                        "id": c["id"],
+                        "type": "function",
+                        "function": {"name": c["name"], "arguments": c["arguments"]},
+                    }
+                    for c in turn.tool_calls
+                ]
+            messages.append(asst_msg)
+            if not asst_msg.get("tool_calls"):
+                break
+            for c in turn.tool_calls:
+                out_str = self._run_tool(c, active_tools, task, simulator_client)
+                messages.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out_str})
+        else:
+            if messages and messages[-1]["role"] == "tool":
+                api_msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
+                final_turn = teacher_client.chat_completion(api_msgs, tools=None)
+                final_msg: dict[str, Any] = {"role": "assistant", "content": final_turn.content}
+                if final_turn.reasoning_content:
+                    final_msg["reasoning_content"] = final_turn.reasoning_content
+                messages.append(final_msg)
+
+    def _simulate_user_followup(
+        self, messages: Sequence[dict[str, Any]], task: TaskSpec, simulator_client: OpenAIToolClient
+    ) -> str:
+        transcript = "\n".join(
+            f"{m['role']}: {str(m.get('content') or '')[:600]}"
+            for m in messages
+            if m.get("role") in {"user", "assistant"}
+        )
+        sim_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "You are simulating the user in a realistic multi-turn conversation. "
+                    "Write one concise, natural follow-up user turn that probes deeper, asks for a refinement, "
+                    "or challenges an edge case. Reply with ONLY the user message text."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Domain: {task.domain} | Lang: {task.lang}\nConversation so far:\n{transcript}",
+            },
+        ]
+        return simulator_client.chat_completion(sim_msgs, tools=None, max_tokens=256).content.strip()
+
     def fill(
         self,
         task: TaskSpec,
@@ -490,15 +302,23 @@ class InteractiveToolFiller:
         tool_pool: Sequence[dict[str, Any]],
         rng: random.Random,
     ) -> GeneratedSample:
-        active_tools = _select_active_tools(task, tool_pool, self.config.allow_tool_calls, rng)
+        active_tools = select_active_tools(task, tool_pool, self.config.allow_tool_calls, rng)
         sys_parts: list[str] = []
         if task.system_prompt or self.config.system_prompt:
             sys_parts.append(str(task.system_prompt or self.config.system_prompt))
         source_text = str(task.metadata.get("source_text") or "").strip()
         if source_text:
-            sys_parts.append(f"Reference passage:\n{source_text[:4000]}")
+            sys_parts.append(f"Reference passage:\n{source_text[: self.config.max_source_chars]}")
         if self.config.require_thinking:
             sys_parts.append("Think carefully step-by-step before responding or invoking tools.")
+
+        raw_followups = task.metadata.get("followup_prompts")
+        followups = [str(x).strip() for x in raw_followups if str(x).strip()] if isinstance(raw_followups, list) else []
+        planned_turns = (
+            min(self.config.max_turns, 1 + len(followups))
+            if followups
+            else (self.config.max_turns if self.config.multi_turn else 1)
+        )
 
         last_errors: list[str] = []
         for _attempt in range(self.config.max_retries + 1):
@@ -506,58 +326,37 @@ class InteractiveToolFiller:
             if sys_parts:
                 messages.append({"role": "system", "content": "\n\n".join(sys_parts)})
             messages.append({"role": "user", "content": task.user_prompt})
+            self._run_assistant_turn(messages, active_tools, task, teacher_client, simulator_client)
 
-            for _round in range(self.config.max_tool_rounds):
-                api_msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
-                turn = teacher_client.chat_completion(
-                    api_msgs, tools=active_tools if (self.config.allow_tool_calls and active_tools) else None
+            for turn_idx in range(1, planned_turns):
+                next_user = (
+                    followups[turn_idx - 1]
+                    if turn_idx - 1 < len(followups)
+                    else self._simulate_user_followup(messages, task, simulator_client)
                 )
-                asst_msg: dict[str, Any] = {"role": "assistant", "content": turn.content}
-                if turn.reasoning_content:
-                    asst_msg["reasoning_content"] = turn.reasoning_content
-                if turn.tool_calls and self.config.allow_tool_calls:
-                    asst_msg["tool_calls"] = [
-                        {
-                            "id": c["id"],
-                            "type": "function",
-                            "function": {"name": c["name"], "arguments": c["arguments"]},
-                        }
-                        for c in turn.tool_calls
-                    ]
-                messages.append(asst_msg)
-                if not asst_msg.get("tool_calls"):
+                if not next_user:
                     break
-                for c in turn.tool_calls:
-                    out_str = self._run_tool(c, active_tools, task, simulator_client)
-                    messages.append(
-                        {"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": out_str}
-                    )
-            else:
-                if messages and messages[-1]["role"] == "tool":
-                    api_msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
-                    final_turn = teacher_client.chat_completion(api_msgs, tools=None)
-                    final_msg: dict[str, Any] = {"role": "assistant", "content": final_turn.content}
-                    if final_turn.reasoning_content:
-                        final_msg["reasoning_content"] = final_turn.reasoning_content
-                    messages.append(final_msg)
+                messages.append({"role": "user", "content": next_user})
+                self._run_assistant_turn(messages, active_tools, task, teacher_client, simulator_client)
 
-            norm_msgs = _normalize_messages(messages, thinking_format=self.config.thinking_format)
+            norm_msgs = normalize_messages(messages, thinking_format=self.config.thinking_format)
             errors = validate_generated_sample(
                 norm_msgs,
                 active_tools,
                 require_thinking=self.config.require_thinking,
                 allow_tool_calls=self.config.allow_tool_calls,
                 thinking_format=self.config.thinking_format,
+                forbid_thinking=self.config.forbid_thinking,
             )
+            if not errors and self._verifiers:
+                errors = _run_verifiers(self._verifiers, task, norm_msgs, active_tools)
             if not errors:
                 return GeneratedSample(
                     sample_id=f"syn_{uuid.uuid4().hex[:12]}",
                     task_id=task.task_id,
                     messages=tuple(norm_msgs),
                     tools=tuple(active_tools),
-                    lineage=_build_lineage(
-                        task, self.name, teacher_client.config.model, self.prompt_model_name
-                    ),
+                    lineage=build_lineage(task, self.name, teacher_client.config.model, self.prompt_model_name),
                 )
             last_errors = errors
         raise DataError(

@@ -29,6 +29,7 @@ PLUGIN_GROUPS: dict[str, str] = {
     "score_plugin": "datautil.score_plugin",
     "synth_strategy": "datautil.synth_strategy",
     "synth_filler": "datautil.synth_filler",
+    "synth_verifier": "datautil.synth_verifier",
 }
 
 _REGISTRY: dict[str, dict[str, Callable[..., Any]]] = {
