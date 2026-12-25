@@ -5,10 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 import math
-import os
 from pathlib import Path
 import threading
-import time
 from typing import Any, Callable, Sequence
 
 from openai import APIError, OpenAI

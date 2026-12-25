@@ -9,7 +9,6 @@ import unittest
 
 import yaml
 
-from datautil.common.errors import DataError
 from datautil.conversation.judge import OpenAIJudgeScorer, parse_logprob_score
 from datautil.conversation.model import Conversation, DatasetRecord, Message
 from datautil.conversation.synth import (
