@@ -24,6 +24,7 @@ class SeedPassthroughStrategy:
     """
 
     name = "seed_passthrough"
+    requires_prompt_model = False
 
     def __init__(
         self,
@@ -129,6 +130,7 @@ class VerifiableIFStrategy:
     """
 
     name = "verifiable_if"
+    requires_prompt_model = False
 
     def __init__(
         self,

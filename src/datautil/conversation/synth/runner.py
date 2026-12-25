@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 import json
 from pathlib import Path
 import random
@@ -233,9 +233,8 @@ class SynthRunner:
                     # Stage 1: Propose tasks when pending queue is shorter than remaining samples
                     while len(pending_tasks) < remaining and not budget.is_exhausted():
                         deficit = remaining - len(pending_tasks)
-                        # Zero-API sequential strategies can propose the full deficit in one call
-                        all_passthrough = all(getattr(st, "name", "") in {"seed_passthrough", "verifiable_if"} for st in strategies)
-                        n_workers = 1 if all_passthrough else min(cfg.prompt_model.workers, max(1, deficit))
+                        all_local = all(not getattr(st, "requires_prompt_model", True) for st in strategies)
+                        n_workers = 1 if all_local else min(cfg.prompt_model.workers, max(1, deficit))
                         if n_workers <= 1:
                             strat = rng.choices(strategies, weights=weights, k=1)[0]
                             child_rng = random.Random(rng.randrange(1 << 30))
@@ -250,7 +249,7 @@ class SynthRunner:
                                         tasks_proposed_new += 1
                                 else:
                                     empty_proposal_rounds += 1
-                                    if all_passthrough:
+                                    if all_local:
                                         stop_reason = "seeds_exhausted"
                                         break
                                     proposal_errors += 1
@@ -298,7 +297,7 @@ class SynthRunner:
                     if not pending_tasks or stop_reason in {"max_consecutive_errors", "budget_exhausted"}:
                         break
 
-                    # Stage 2: Fill a wave of up to `remaining` pending tasks
+                    # Stage 2: Fill a wave of up to `remaining` pending tasks with bounded in-flight backpressure
                     wave_size = min(len(pending_tasks), target - len(samples))
                     wave = pending_tasks[:wave_size]
                     pending_tasks = pending_tasks[wave_size:]
@@ -324,30 +323,49 @@ class SynthRunner:
                                 failure_reasons[_classify_failure_reason(exc)] += 1
                                 checkpoint.append_failed_task(task.task_id, str(exc))
                     else:
-                        child_rngs = [random.Random(rng.randrange(1 << 30)) for _ in wave]
+                        max_in_flight = max(f_workers, f_workers * 4)
+                        wave_iter = iter(wave)
+                        in_flight: dict[Any, TaskSpec] = {}
+                        stop_submitting = False
                         with ThreadPoolExecutor(max_workers=f_workers) as ex:
-                            fut_to_task = {
-                                ex.submit(filler.fill, task, t_client, s_client, pool.tool_pool, crng): task
-                                for task, crng in zip(wave, child_rngs)
-                            }
-                            for fut in as_completed(fut_to_task):
-                                task = fut_to_task[fut]
-                                try:
-                                    sample = fut.result()
-                                    if len(samples) < target:
-                                        checkpoint.append_sample(sample)
-                                        samples.append(sample)
-                                        pbar.update(1, note=f"ok={len(samples):,} fail={fill_failures:,}")
-                                    consecutive_errors = 0
-                                except BudgetExhaustedError:
-                                    stop_reason = "budget_exhausted"
-                                    for pending_f in fut_to_task:
-                                        pending_f.cancel()
-                                except DataError as exc:
-                                    fill_failures += 1
-                                    consecutive_errors += 1
-                                    failure_reasons[_classify_failure_reason(exc)] += 1
-                                    checkpoint.append_failed_task(task.task_id, str(exc))
+                            while True:
+                                while not stop_submitting and len(in_flight) < max_in_flight:
+                                    if len(samples) >= target or budget.is_exhausted():
+                                        stop_submitting = True
+                                        break
+                                    next_task = next(wave_iter, None)
+                                    if next_task is None:
+                                        stop_submitting = True
+                                        break
+                                    crng = random.Random(rng.randrange(1 << 30))
+                                    fut = ex.submit(filler.fill, next_task, t_client, s_client, pool.tool_pool, crng)
+                                    in_flight[fut] = next_task
+                                if not in_flight:
+                                    break
+                                done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                                for fut in done:
+                                    task = in_flight.pop(fut)
+                                    try:
+                                        sample = fut.result()
+                                        if len(samples) < target:
+                                            checkpoint.append_sample(sample)
+                                            samples.append(sample)
+                                            pbar.update(1, note=f"ok={len(samples):,} fail={fill_failures:,}")
+                                        consecutive_errors = 0
+                                    except BudgetExhaustedError:
+                                        stop_reason = "budget_exhausted"
+                                        stop_submitting = True
+                                        for pending_f in in_flight:
+                                            pending_f.cancel()
+                                    except DataError as exc:
+                                        fill_failures += 1
+                                        consecutive_errors += 1
+                                        failure_reasons[_classify_failure_reason(exc)] += 1
+                                        checkpoint.append_failed_task(task.task_id, str(exc))
+                                    if consecutive_errors >= max_consecutive_errors:
+                                        stop_submitting = True
+                                        for pending_f in in_flight:
+                                            pending_f.cancel()
 
                     if consecutive_errors >= max_consecutive_errors:
                         stop_reason = "max_consecutive_errors"

@@ -118,6 +118,7 @@ class TaskStrategy(Protocol):
     """Protocol implemented by built-in and custom .py synthesis strategies."""
 
     name: str
+    requires_prompt_model: bool
 
     def propose(
         self,

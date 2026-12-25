@@ -87,26 +87,16 @@ def resolve_openai_credentials(
     has_injected_client: bool,
 ) -> tuple[str, str, str | None]:
     """Resolve (model, base_url, api_key) with zero-boilerplate defaults for local servers."""
-    resolved_model = model or os.environ.get("DATAUTIL_MODEL")
-    if not resolved_model or not str(resolved_model).strip():
-        raise DataError("missing_model", "Logp scorer requires options.model or DATAUTIL_MODEL")
-    resolved_url = str(
-        base_url
-        or os.environ.get("DATAUTIL_API_BASE_URL")
-        or os.environ.get("OPENAI_BASE_URL")
-        or "https://api.openai.com/v1"
+    from datautil.common.llm_client import resolve_openai_endpoint
+
+    return resolve_openai_endpoint(
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        api_key_env=api_key_env,
+        has_injected_client=has_injected_client,
+        missing_model_hint="Logp scorer requires options.model or DATAUTIL_MODEL",
     )
-    if has_injected_client:
-        return str(resolved_model).strip(), resolved_url, None
-    if api_key is not None and str(api_key).strip():
-        resolved_key = str(api_key).strip()
-    elif api_key_env:
-        resolved_key = os.environ.get(str(api_key_env), "")
-        if not resolved_key:
-            raise DataError("missing_api_key", f"Environment variable {api_key_env} is not set")
-    else:
-        resolved_key = os.environ.get("DATAUTIL_API_KEY") or os.environ.get("OPENAI_API_KEY") or "EMPTY"
-    return str(resolved_model).strip(), resolved_url, resolved_key
 
 
 def extract_choice_logprobs(
@@ -321,69 +311,46 @@ def write_logp_details(results: Sequence[LogpResult], path: Path) -> None:
                 fh.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
 
 
+def _valid_logp_cache_entry(item: dict[str, Any]) -> bool:
+    return isinstance(item.get("mean_nll"), (int, float)) and not item.get("error")
+
+
 class JsonlScoreCache:
     """Thread-safe, append-only JSONL disk cache for raw logp metrics."""
 
     def __init__(self, path: Path | None) -> None:
+        from datautil.common.jsonl_store import KeyedJsonlCache
+
         self.path = path
-        self._fh: Any = None
-        self._lock = threading.Lock()
+        self._store = KeyedJsonlCache(path, validator=_valid_logp_cache_entry)
         self.entries: dict[str, dict[str, Any]] = {}
 
     def load(self) -> dict[str, dict[str, Any]]:
-        if self.path is None or not self.path.exists():
-            self.entries = {}
-            return self.entries
-        loaded: dict[str, dict[str, Any]] = {}
-        with self.path.open("r", encoding="utf-8", newline="\n") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if (
-                    isinstance(item, dict)
-                    and isinstance(item.get("cache_key"), str)
-                    and isinstance(item.get("mean_nll"), (int, float))
-                    and not item.get("error")
-                ):
-                    loaded[item["cache_key"]] = item
-        self.entries = loaded
-        return loaded
+        self.entries = self._store.load()
+        return self.entries
 
     def open_append(self) -> None:
-        if self.path is None or self._fh is not None:
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._fh = self.path.open("a", encoding="utf-8", newline="\n")
+        self._store.open_append()
 
     def append(self, cache_key: str, res: LogpResult) -> None:
-        if self._fh is None:
-            return
-        entry = {
-            "cache_key": cache_key,
-            "record_id": res.record_id,
-            "token_count": res.token_count,
-            "total_logp": res.total_logp,
-            "total_nll": res.total_nll,
-            "mean_nll": res.mean_nll,
-            "ppl": res.ppl,
-            "uncond_ppl": res.uncond_ppl,
-            "ifd": res.ifd,
-            "model": res.model,
-            "mode": res.mode,
-        }
-        with self._lock:
-            self._fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            self._fh.flush()
+        self._store.put(
+            {
+                "cache_key": cache_key,
+                "record_id": res.record_id,
+                "token_count": res.token_count,
+                "total_logp": res.total_logp,
+                "total_nll": res.total_nll,
+                "mean_nll": res.mean_nll,
+                "ppl": res.ppl,
+                "uncond_ppl": res.uncond_ppl,
+                "ifd": res.ifd,
+                "model": res.model,
+                "mode": res.mode,
+            }
+        )
 
     def close(self) -> None:
-        if self._fh is not None:
-            self._fh.close()
-            self._fh = None
+        self._store.close()
 
     def __enter__(self) -> "JsonlScoreCache":
         self.load()
@@ -413,6 +380,8 @@ class CompletionsLogpClient:
         injected_client: Any | None = None,
         openai_cls: Any = OpenAI,
     ) -> None:
+        from datautil.common.llm_client import RetryPolicy
+
         self.model = model
         self.base_url = base_url
         self._api_key = api_key
@@ -425,6 +394,7 @@ class CompletionsLogpClient:
         self.timeout = float(timeout)
         self.max_retries = int(max_retries)
         self.retry_backoff = float(retry_backoff)
+        self._retry = RetryPolicy(max_retries=self.max_retries, retry_backoff=self.retry_backoff)
         self._injected_client = injected_client
         self._openai_cls = openai_cls
         self._client: Any = None
@@ -451,8 +421,9 @@ class CompletionsLogpClient:
         self, prompts: list[str], location: str = ""
     ) -> list[tuple[list[float | None], list[int] | None]]:
         """Fetch echo token logprobs for one or more prompts."""
-        attempt = 0
-        while True:
+        from datautil.common.llm_client import call_with_retry
+
+        def _invoke() -> list[tuple[list[float | None], list[int] | None]]:
             with self._max_tokens_lock:
                 cur_max_tokens = self._max_tokens
             body: dict[str, Any] = {
@@ -465,37 +436,33 @@ class CompletionsLogpClient:
             }
             if self.extra_body:
                 body["extra_body"] = self.extra_body
-            try:
-                response = self._client.completions.create(**body)
-                choices = response.choices
-                if len(choices) != len(prompts):
-                    raise DataError(
-                        "logp_response",
-                        f"Expected {len(prompts)} choices, got {len(choices)}",
-                        location,
-                    )
-                ordered = sorted(choices, key=lambda c: int(_attr(c, "index", 0)))
-                return [extract_choice_logprobs(ch, drop_trailing=cur_max_tokens) for ch in ordered]
-            except APIError as exc:
-                status = getattr(exc, "status_code", None)
-                if cur_max_tokens == 0 and status in {400, 422}:
-                    with self._max_tokens_lock:
-                        self._max_tokens = 1
-                    continue
-                retriable = status is None or status in {408, 409, 429} or status >= 500
-                if attempt < self.max_retries and retriable:
-                    attempt += 1
-                    time.sleep(self.retry_backoff * (2 ** (attempt - 1)))
-                    continue
-                raise DataError("logp_api_error", str(exc), location) from exc
-            except DataError:
-                raise
-            except (IndexError, TypeError, AttributeError) as exc:
-                if attempt < self.max_retries:
-                    attempt += 1
-                    time.sleep(self.retry_backoff * (2 ** (attempt - 1)))
-                    continue
-                raise DataError("logp_response", f"Malformed completions response: {exc}", location) from exc
+            response = self._client.completions.create(**body)
+            choices = response.choices
+            if len(choices) != len(prompts):
+                raise DataError(
+                    "logp_response",
+                    f"Expected {len(prompts)} choices, got {len(choices)}",
+                    location,
+                )
+            ordered = sorted(choices, key=lambda c: int(_attr(c, "index", 0)))
+            return [extract_choice_logprobs(ch, drop_trailing=cur_max_tokens) for ch in ordered]
+
+        def _on_api_error(exc: APIError) -> bool:
+            status = getattr(exc, "status_code", None)
+            with self._max_tokens_lock:
+                if self._max_tokens == 0 and status in {400, 422}:
+                    self._max_tokens = 1
+                    return True
+            return False
+
+        return call_with_retry(
+            _invoke,
+            policy=self._retry,
+            api_error_code="logp_api_error",
+            response_error_code="logp_response",
+            location=location,
+            on_api_error=_on_api_error,
+        )
 
     def score_sequence(
         self, text: str, *, start_char_offset: int = 0, location: str = ""
