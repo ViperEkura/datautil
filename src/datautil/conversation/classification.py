@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
+from typing import Any
 
 import yaml
-from openai import APIError, OpenAI
+from openai import OpenAI
 
 from datautil.common.errors import DataError
+from datautil.common.llm_client import RetryPolicy, call_with_retry
 from datautil.conversation.model import DatasetRecord
 from datautil.conversation.text import record_text
 
@@ -68,10 +69,17 @@ class OpenAICompatibleClassifier:
         timeout: float = 30.0,
         max_retries: int = 0,
         retry_backoff: float = 0.5,
+        reasoning_effort: str | None = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> None:
+        from datautil.common.llm_client import RetryPolicy
+
         self.model = model
         self.max_retries = max_retries
         self.retry_backoff = retry_backoff
+        self.reasoning_effort = reasoning_effort
+        self.extra_body = dict(extra_body) if extra_body else None
+        self._retry = RetryPolicy(max_retries=max_retries, retry_backoff=retry_backoff)
         self.client = OpenAI(
             api_key=api_key,
             base_url=base_url,
@@ -118,10 +126,12 @@ class OpenAICompatibleClassifier:
         *,
         prompt: str | None = None,
     ) -> str:
+        from datautil.common.llm_client import call_with_retry
+
         system_prompt = (
             prompt if prompt is not None else self.build_prompt(labels, scheme)
         )
-        body = {
+        body: dict[str, Any] = {
             "model": self.model,
             "temperature": 0,
             "messages": [
@@ -129,21 +139,16 @@ class OpenAICompatibleClassifier:
                 {"role": "user", "content": record_text(record)},
             ],
         }
-        attempt = 0
-        while True:
-            try:
-                result = self.client.chat.completions.create(**body)
-                break
-            except APIError as exc:
-                status = getattr(exc, "status_code", None)
-                retriable = status is None or status in {408, 409, 429} or status >= 500
-                if attempt < self.max_retries and retriable:
-                    attempt += 1
-                    time.sleep(self.retry_backoff * (2 ** (attempt - 1)))
-                    continue
-                raise DataError(
-                    "classifier_api_error", str(exc), record.source_location
-                ) from exc
+        if self.reasoning_effort is not None:
+            body["reasoning_effort"] = self.reasoning_effort
+        if self.extra_body:
+            body["extra_body"] = self.extra_body
+        result = call_with_retry(
+            lambda: self.client.chat.completions.create(**body),
+            policy=self._retry,
+            api_error_code="classifier_api_error",
+            location=record.source_location,
+        )
         try:
             label = result.choices[0].message.content.strip()
         except (IndexError, TypeError, AttributeError) as exc:

@@ -358,6 +358,60 @@ class SynthVerifiersAndLogprobTests(DatautilTestCase):
         self.assertTrue(fake.calls[0]["logprobs"])
         self.assertEqual(fake.calls[0]["reasoning_effort"], "none")
         self.assertNotIn("tools", fake.calls[0])
+        self.assertEqual(scorer.last_stats["usage"]["requests"], 1)
+        self.assertEqual(scorer.last_stats["usage"]["total_tokens"], 70)
+
+    def test_lazy_plugin_registry_and_bounded_multiworker_window(self):
+        from datautil.common.plugins import _REGISTRY, list_plugins, resolve_plugin_factory
+
+        saved = dict(_REGISTRY["synth_verifier"])
+        try:
+            _REGISTRY["synth_verifier"].clear()
+            self.assertIn("code_lint", list_plugins("synth_verifier"))
+            cls = resolve_plugin_factory("synth_verifier", "code_lint")
+            self.assertIs(cls, CodeLintVerifier)
+        finally:
+            _REGISTRY["synth_verifier"].update(saved)
+
+        seeds_path = self.root / "batch10.jsonl"
+        write_jsonl(seeds_path, [{"id": f"s{i}", "prompt": f"解释主题 {i}"} for i in range(10)])
+        recipe_path = self.root / "batch10.yaml"
+        recipe_path.write_text(
+            yaml.safe_dump(
+                {
+                    "version": 1,
+                    "mode": "sft-synth",
+                    "output_dir": str(self.root / "out10"),
+                    "progress": False,
+                    "seeds": [{"name": "b10", "path": str(seeds_path), "kind": "prompts", "domain": "qa", "lang": "zh"}],
+                    "models": {
+                        "teacher_model": {
+                            "model": "deepseek-flash",
+                            "base_url": "https://api.deepseek.com",
+                            "reasoning_effort": "none",
+                            "workers": 3,
+                        }
+                    },
+                    "strategy": {"name": "seed_passthrough", "options": {"sequential": True}},
+                    "filler": {
+                        "mode": "interactive",
+                        "require_thinking": False,
+                        "forbid_thinking": True,
+                        "allow_tool_calls": False,
+                        "verifiers": ["hygiene"],
+                    },
+                    "budget": {"target_samples": 10},
+                    "export": {"format": "jsonl"},
+                },
+                allow_unicode=True,
+            ),
+            encoding="utf-8",
+        )
+        fake = _FakeClient(lambda kw, i: _chat_resp(f"简明回答 #{i}。"))
+        manifest = run_sft_synth(recipe_path, teacher_client=fake, prompt_client=fake, simulator_client=fake)
+        self.assertEqual(manifest["samples_generated"], 10)
+        self.assertEqual(manifest["stop_reason"], "target_reached")
+        self.assertEqual(len(fake.calls), 10)
 
 
 if __name__ == "__main__":

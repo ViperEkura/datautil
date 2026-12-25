@@ -36,6 +36,38 @@ _REGISTRY: dict[str, dict[str, Callable[..., Any]]] = {
     kind: {} for kind in PLUGIN_GROUPS
 }
 
+_LAZY_REGISTRY: dict[str, dict[str, str]] = {
+    "embedding": {},
+    "scorer": {
+        "openai-judge": "datautil.conversation.judge:OpenAIJudgeScorer",
+        "llm-judge": "datautil.conversation.judge:OpenAIJudgeScorer",
+        "openai-logp": "datautil.conversation.logp:OpenAILogpScorer",
+        "logp": "datautil.conversation.logp:OpenAILogpScorer",
+        "openai-ppl": "datautil.conversation.logp:OpenAILogpScorer",
+    },
+    "resolver": {},
+    "score_plugin": {},
+    "synth_strategy": {
+        "self_instruct": "datautil.conversation.synth.strategies:SelfInstructStrategy",
+        "evol_instruct": "datautil.conversation.synth.strategies:EvolInstructStrategy",
+        "persona_instruct": "datautil.conversation.synth.strategies:PersonaInstructStrategy",
+        "doc_to_qa": "datautil.conversation.synth.strategies:DocToQaStrategy",
+        "seed_passthrough": "datautil.conversation.synth.verifiable_strategies:SeedPassthroughStrategy",
+        "verifiable_if": "datautil.conversation.synth.verifiable_strategies:VerifiableIFStrategy",
+    },
+    "synth_filler": {
+        "tool_fill": "datautil.conversation.synth.fillers:ToolFillFiller",
+        "interactive": "datautil.conversation.synth.fillers:InteractiveToolFiller",
+    },
+    "synth_verifier": {
+        "hygiene": "datautil.conversation.synth.verifiers:HygieneVerifier",
+        "code_lint": "datautil.conversation.synth.verifiers:CodeLintVerifier",
+        "constraints": "datautil.conversation.synth.verifiers:ConstraintsVerifier",
+        "thinking_bounds": "datautil.conversation.synth.verifiers:ThinkingBoundsVerifier",
+        "tool_schema": "datautil.conversation.synth.verifiers:ToolSchemaVerifier",
+    },
+}
+
 
 def register_plugin(
     kind: str, name: str, factory: Callable[..., Any]
@@ -49,14 +81,24 @@ def register_plugin(
     _REGISTRY[kind][name] = factory
 
 
-def list_plugins(kind: str) -> list[str]:
-    """List available plugin names from both the local registry and entry points."""
+def register_lazy_plugin(kind: str, name: str, dotted_spec: str) -> None:
+    """Register a lazily imported ``module:Attr`` plugin spec without import-time side effects."""
     if kind not in PLUGIN_GROUPS:
         raise DataError(
             "invalid_plugin_kind",
             f"Unsupported plugin kind {kind!r}; expected one of {sorted(PLUGIN_GROUPS)}",
         )
-    names = set(_REGISTRY[kind].keys())
+    _LAZY_REGISTRY[kind][name] = dotted_spec
+
+
+def list_plugins(kind: str) -> list[str]:
+    """List available plugin names from eager registry, lazy registry, and entry points."""
+    if kind not in PLUGIN_GROUPS:
+        raise DataError(
+            "invalid_plugin_kind",
+            f"Unsupported plugin kind {kind!r}; expected one of {sorted(PLUGIN_GROUPS)}",
+        )
+    names = set(_REGISTRY[kind].keys()) | set(_LAZY_REGISTRY[kind].keys())
     group = PLUGIN_GROUPS[kind]
     eps = entry_points()
     selected = eps.select(group=group) if hasattr(eps, "select") else eps.get(group, [])
@@ -154,6 +196,9 @@ def resolve_plugin_factory(
         return _load_dotted(raw)
 
     factory: Any = _REGISTRY[kind].get(raw)
+    if factory is None and raw in _LAZY_REGISTRY[kind]:
+        factory = _load_dotted(_LAZY_REGISTRY[kind][raw])
+        _REGISTRY[kind][raw] = factory
     if factory is None:
         group = PLUGIN_GROUPS[kind]
         eps = entry_points()
