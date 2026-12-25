@@ -14,7 +14,16 @@ import yaml
 from datautil.common.errors import DataError
 from datautil.common.index import DiskIndex
 from datautil.common.storage import storage_for, iter_raw, output_writer
+from datautil.conversation.code_lint import (
+    CODE_LINT_BOOL_KEYS,
+    evaluate_code_lint_conditions,
+)
 from datautil.conversation.formats import ADAPTERS, validate_record
+from datautil.conversation.hygiene import (
+    HYGIENE_BOOL_KEYS,
+    V22_CLEAN_PRESET_RULES,
+    evaluate_hygiene_conditions,
+)
 from datautil.conversation.model import Conversation, DatasetRecord, Message
 from datautil.conversation.repetition import compute_think_answer_overlap
 from datautil.conversation.text import project_record_text, resolve_fields
@@ -37,13 +46,14 @@ _RATIO_FILTER_KEYS = {
 _POSITIVE_FLOAT_FILTER_KEYS = {
     "max_thinking_to_answer_ratio",
 }
-_BOOL_FILTER_KEYS = {
+_REP_BOOL_FILTER_KEYS = {
     "no_trailing_loop",
     "no_malformed_thinking",
     "no_unclosed_code_fence",
     "no_special_token_leak",
     "strip_code_blocks",
 }
+_BOOL_FILTER_KEYS = _REP_BOOL_FILTER_KEYS | HYGIENE_BOOL_KEYS | CODE_LINT_BOOL_KEYS
 _INT_FILTER_KEYS = {
     "min_messages",
     "max_messages",
@@ -58,7 +68,7 @@ _INT_FILTER_KEYS = {
 _REPETITION_FILTER_KEYS = (
     _RATIO_FILTER_KEYS
     | _POSITIVE_FLOAT_FILTER_KEYS
-    | _BOOL_FILTER_KEYS
+    | _REP_BOOL_FILTER_KEYS
     | {
         "max_assistant_chars",
         "max_thinking_chars",
@@ -132,6 +142,7 @@ BUILTIN_RULE_PRESETS: dict[str, list[dict[str, Any]]] = {
             },
         },
     ],
+    "sft-v22-clean": V22_CLEAN_PRESET_RULES,
 }
 
 
@@ -338,6 +349,12 @@ def _keep(
     )
     if not basic_ok:
         return False, cached_rep
+    if conditions.keys() & HYGIENE_BOOL_KEYS:
+        if not evaluate_hygiene_conditions(record, conditions):
+            return False, cached_rep
+    if conditions.keys() & CODE_LINT_BOOL_KEYS:
+        if not evaluate_code_lint_conditions(record, conditions):
+            return False, cached_rep
     if not (conditions.keys() & _REPETITION_FILTER_KEYS):
         return True, cached_rep
     rep = cached_rep
