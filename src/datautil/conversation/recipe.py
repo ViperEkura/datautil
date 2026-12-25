@@ -43,6 +43,11 @@ from datautil.conversation.mixer import mix_by_token_budget
 from datautil.conversation.model import DatasetRecord
 from datautil.conversation.reader import read_records
 from datautil.conversation.repetition import DEFAULT_FORBIDDEN_TOKENS
+from datautil.conversation._recipe_helpers import (
+    decontam_shingle_indices,
+    stratified_train_val_split,
+    write_grouped_by_domain,
+)
 from datautil.conversation.text import normalize_text, project_record_text, resolve_fields
 
 
@@ -128,6 +133,24 @@ def _decontam_indices(
         else None,
     )
 
+    mode = str(decontam_cfg.get("mode", "ngram")).lower()
+    if mode not in {"ngram", "shingle", "both"}:
+        raise DataError("invalid_sft_recipe", f"Unsupported decontam mode {mode!r}; expected ngram, shingle, or both")
+
+    hits: set[int] = set()
+    if mode in {"shingle", "both"}:
+        hits |= decontam_shingle_indices(
+            records,
+            active_indices,
+            refs,
+            base_dir,
+            fields=fields,
+            window_chars=int(decontam_cfg.get("window_chars", 48)),
+            min_chars=int(decontam_cfg.get("min_chars", 24)),
+        )
+    if mode == "shingle":
+        return hits
+
     ref_ngrams: set[str] = set()
     for ref in refs:
         rpath = _resolve_path(base_dir, str(ref))
@@ -139,12 +162,15 @@ def _decontam_indices(
                 continue
             try:
                 obj = json.loads(line)
-                txt = (
-                    obj.get("question")
-                    or obj.get("prompt")
-                    or obj.get("text")
-                    or line
-                )
+                if isinstance(obj, dict):
+                    txt = (
+                        obj.get("question")
+                        or obj.get("prompt")
+                        or obj.get("text")
+                        or line
+                    )
+                else:
+                    txt = line
             except json.JSONDecodeError:
                 txt = line
             norm = normalize_text(str(txt))
@@ -156,10 +182,11 @@ def _decontam_indices(
                 ref_ngrams.add(norm)
 
     if not ref_ngrams:
-        return set()
+        return hits
 
-    hits: set[int] = set()
     for idx in active_indices:
+        if idx in hits:
+            continue
         proj = project_record_text(records[idx], fields=fields)
         if not proj:
             continue
@@ -576,9 +603,14 @@ def run_sft_recipe(
 
     val_ratio = float(export_cfg.get("val_ratio", 0.0))
     if val_ratio > 0 and len(export_rows) >= 2:
-        val_n = max(1, int(round(len(export_rows) * val_ratio)))
-        val_rows = export_rows[:val_n]
-        train_rows = export_rows[val_n:]
+        if export_cfg.get("stratified_val", False):
+            train_rows, val_rows = stratified_train_val_split(
+                export_rows, selected_meta, val_ratio=val_ratio, seed=seed
+            )
+        else:
+            val_n = max(1, int(round(len(export_rows) * val_ratio)))
+            val_rows = export_rows[:val_n]
+            train_rows = export_rows[val_n:]
     else:
         val_rows = []
         train_rows = export_rows
@@ -587,9 +619,14 @@ def run_sft_recipe(
     num_shards = int(export_cfg.get("num_shards", 1))
     data_dir = out_dir / "data"
     with ProgressBar("5/5 export", total=len(train_rows), enabled=bool(cfg.get("progress", True))) as epbar:
-        train_files = _write_sharded(
-            train_rows, data_dir, prefix="train", fmt=exp_fmt, num_shards=num_shards
-        )
+        if export_cfg.get("group_by_domain", False):
+            train_files = write_grouped_by_domain(
+                train_rows, data_dir, fmt=exp_fmt, num_shards=num_shards, writer_fn=_write_sharded
+            )
+        else:
+            train_files = _write_sharded(
+                train_rows, data_dir, prefix="train", fmt=exp_fmt, num_shards=num_shards
+            )
         epbar.update(len(train_rows), note=f"shards={len(train_files)}")
     val_files = (
         _write_sharded(val_rows, data_dir, prefix="val", fmt=exp_fmt, num_shards=1)

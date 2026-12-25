@@ -51,6 +51,26 @@ def evaluate_contract(
                     f"bucket {b['domain']}/{b['lang']} fill_rate={b['fill_rate']:.2%} < {min_fill:.2%}"
                 )
 
+    require_all_quads = bool(contract.get("require_all_quadrants", False))
+    min_quad = int(contract["min_quadrant_records"]) if "min_quadrant_records" in contract else (1 if require_all_quads else 0)
+    if min_quad > 0 and total > 0:
+        quad_langs = tuple(contract.get("quadrant_langs") or ("en", "zh"))
+        quad_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for r in selected_metadata:
+            dom = str(r.get("domain", "unknown"))
+            lang = str(r.get("lang", "unknown"))
+            mode = "think" if r.get("has_thinking") else "direct"
+            quad_counts[dom][f"{lang}_{mode}"] += 1
+        for dom in sorted(quad_counts):
+            for lang in quad_langs:
+                for mode in ("direct", "think"):
+                    qkey = f"{lang}_{mode}"
+                    cnt = quad_counts[dom].get(qkey, 0)
+                    if cnt < min_quad:
+                        violations.append(
+                            f"quadrant {dom}/{qkey} records={cnt} < min_quadrant_records={min_quad}"
+                        )
+
     return violations
 
 
@@ -58,14 +78,17 @@ def build_summary_stats(selected_metadata: Sequence[dict[str, Any]]) -> dict[str
     total_records = len(selected_metadata)
     total_tokens = sum(int(r.get("token_len", 0)) for r in selected_metadata)
     by_domain: dict[str, dict[str, int]] = defaultdict(lambda: {"records": 0, "tokens": 0})
+    by_quadrant: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     by_lang: dict[str, int] = defaultdict(int)
     thinking_tokens = 0
     for r in selected_metadata:
         tlen = int(r.get("token_len", 0))
         dom = str(r.get("domain", "unknown"))
         lang = str(r.get("lang", "unknown"))
+        mode = "think" if r.get("has_thinking") else "direct"
         by_domain[dom]["records"] += 1
         by_domain[dom]["tokens"] += tlen
+        by_quadrant[dom][f"{lang}_{mode}"] += 1
         by_lang[lang] += tlen
         if r.get("has_thinking"):
             thinking_tokens += tlen
@@ -76,6 +99,7 @@ def build_summary_stats(selected_metadata: Sequence[dict[str, Any]]) -> dict[str
         "thinking_token_ratio": round(thinking_tokens / max(1, total_tokens), 4),
         "tokens_by_lang": dict(sorted(by_lang.items())),
         "by_domain": {k: dict(v) for k, v in sorted(by_domain.items())},
+        "by_quadrant": {k: dict(sorted(v.items())) for k, v in sorted(by_quadrant.items())},
     }
 
 
@@ -142,6 +166,18 @@ def render_audit_markdown(manifest: dict[str, Any]) -> str:
         for b in manifest["buckets"]:
             lines.append(
                 f"| `{b['domain']}` | `{b['lang']}` | {b['target_tokens']:,} | {b['actual_tokens']:,} | {b['fill_rate']:.1%} | {b['selected_count']:,} |"
+            )
+        lines.append("")
+
+    by_quad = manifest.get("summary", {}).get("by_quadrant") or {}
+    if by_quad:
+        lines.append("## Domain x Language x Thinking Quadrant Coverage")
+        lines.append("| Domain | EN Direct | EN Think | ZH Direct | ZH Think |")
+        lines.append("|---|---:|---:|---:|---:|")
+        for dom, q in sorted(by_quad.items()):
+            lines.append(
+                f"| `{dom}` | {q.get('en_direct', 0):,} | {q.get('en_think', 0):,} | "
+                f"{q.get('zh_direct', 0):,} | {q.get('zh_think', 0):,} |"
             )
         lines.append("")
 
