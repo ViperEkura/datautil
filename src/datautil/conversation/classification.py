@@ -72,8 +72,6 @@ class OpenAICompatibleClassifier:
         reasoning_effort: str | None = None,
         extra_body: dict[str, Any] | None = None,
     ) -> None:
-        from datautil.common.llm_client import RetryPolicy
-
         self.model = model
         self.max_retries = max_retries
         self.retry_backoff = retry_backoff
@@ -126,8 +124,6 @@ class OpenAICompatibleClassifier:
         *,
         prompt: str | None = None,
     ) -> str:
-        from datautil.common.llm_client import call_with_retry
-
         system_prompt = (
             prompt if prompt is not None else self.build_prompt(labels, scheme)
         )
