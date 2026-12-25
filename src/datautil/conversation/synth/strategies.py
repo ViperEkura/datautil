@@ -118,6 +118,7 @@ class TaskStrategy(Protocol):
     """Protocol implemented by built-in and custom .py synthesis strategies."""
 
     name: str
+    requires_prompt_model: bool
 
     def propose(
         self,
@@ -441,11 +442,13 @@ class DocToQaStrategy:
         with_tools: bool = False,
         domain: str | None = None,
         lang: str | None = None,
+        max_source_chars: int = 8000,
     ) -> None:
         self.questions_per_chunk = max(1, int(questions_per_chunk))
         self.with_tools = bool(with_tools)
         self.domain = domain
         self.lang = lang
+        self.max_source_chars = max(200, int(max_source_chars))
 
     def propose(
         self, pool: SeedPool, client: OpenAIToolClient, rng: random.Random, count: int
@@ -476,7 +479,7 @@ class DocToQaStrategy:
                 "role": "user",
                 "content": (
                     f"Generate {n_req} grounded tasks (domain={default_domain}, lang={default_lang}). {tool_hint}\n\n"
-                    f"Source passage ({chunk.seed_id}):\n{source_text[:4000]}"
+                    f"Source passage ({chunk.seed_id}):\n{source_text[: self.max_source_chars]}"
                 ),
             },
         ]
@@ -493,10 +496,17 @@ class DocToQaStrategy:
 
 
 def register_builtin_strategies() -> None:
+    from datautil.conversation.synth.verifiable_strategies import (
+        SeedPassthroughStrategy,
+        VerifiableIFStrategy,
+    )
+
     register_plugin("synth_strategy", "self_instruct", SelfInstructStrategy)
     register_plugin("synth_strategy", "evol_instruct", EvolInstructStrategy)
     register_plugin("synth_strategy", "persona_instruct", PersonaInstructStrategy)
     register_plugin("synth_strategy", "doc_to_qa", DocToQaStrategy)
+    register_plugin("synth_strategy", "seed_passthrough", SeedPassthroughStrategy)
+    register_plugin("synth_strategy", "verifiable_if", VerifiableIFStrategy)
 
 
 register_builtin_strategies()

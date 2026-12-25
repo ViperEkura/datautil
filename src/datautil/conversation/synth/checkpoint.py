@@ -2,45 +2,39 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-import threading
-from typing import Any, TextIO
+from typing import Any
 
+from datautil.common.jsonl_store import AppendOnlyJsonlLog
 from datautil.conversation.synth.fillers import GeneratedSample
 from datautil.conversation.synth.strategies import TaskSpec
 
 
 class SynthCheckpoint:
-    """Append-only JSONL checkpoint storing proposed tasks and completed samples."""
+    """Append-only JSONL checkpoint storing proposed tasks, completed samples, and failed task IDs."""
 
     def __init__(self, cache_dir: Path, fingerprint: str) -> None:
         self.cache_dir = cache_dir
         self.fingerprint = fingerprint
         self.tasks_path = cache_dir / f"tasks_{fingerprint}.jsonl"
         self.samples_path = cache_dir / f"samples_{fingerprint}.jsonl"
-        self._lock = threading.Lock()
-        self._tasks_fp: TextIO | None = None
-        self._samples_fp: TextIO | None = None
+        self.failed_path = cache_dir / f"failed_{fingerprint}.jsonl"
+        self._tasks_log = AppendOnlyJsonlLog(self.tasks_path)
+        self._samples_log = AppendOnlyJsonlLog(self.samples_path)
+        self._failed_log = AppendOnlyJsonlLog(self.failed_path)
 
     def clear(self) -> None:
-        for path in (self.tasks_path, self.samples_path):
-            if path.exists():
-                path.unlink()
+        self._tasks_log.clear()
+        self._samples_log.clear()
+        self._failed_log.clear()
 
     def load_tasks(self) -> list[TaskSpec]:
-        if not self.tasks_path.exists():
-            return []
         tasks: list[TaskSpec] = []
         seen: set[str] = set()
-        for raw_line in self.tasks_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
+        for obj in self._tasks_log.iter_items():
             try:
-                obj = json.loads(line)
                 task = TaskSpec.from_dict(obj)
-            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError):
                 continue
             if task.task_id not in seen:
                 seen.add(task.task_id)
@@ -48,52 +42,41 @@ class SynthCheckpoint:
         return tasks
 
     def load_samples(self) -> list[GeneratedSample]:
-        if not self.samples_path.exists():
-            return []
         samples: list[GeneratedSample] = []
         seen: set[str] = set()
-        for raw_line in self.samples_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
+        for obj in self._samples_log.iter_items():
             try:
-                obj = json.loads(line)
                 sample = GeneratedSample.from_dict(obj)
-            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError):
                 continue
             if sample.sample_id not in seen:
                 seen.add(sample.sample_id)
                 samples.append(sample)
         return samples
 
+    def load_failed_task_ids(self) -> set[str]:
+        return {
+            tid
+            for obj in self._failed_log.iter_items()
+            if (tid := str(obj.get("task_id") or "").strip())
+        }
+
     def __enter__(self) -> "SynthCheckpoint":
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self._tasks_fp = self.tasks_path.open("a", encoding="utf-8", newline="\n")
-        self._samples_fp = self.samples_path.open("a", encoding="utf-8", newline="\n")
+        self._tasks_log.open_append()
+        self._samples_log.open_append()
+        self._failed_log.open_append()
         return self
 
     def __exit__(self, _t: Any, _v: Any, _tb: Any) -> None:
-        if self._tasks_fp is not None:
-            self._tasks_fp.flush()
-            self._tasks_fp.close()
-            self._tasks_fp = None
-        if self._samples_fp is not None:
-            self._samples_fp.flush()
-            self._samples_fp.close()
-            self._samples_fp = None
+        self._tasks_log.close()
+        self._samples_log.close()
+        self._failed_log.close()
 
     def append_task(self, task: TaskSpec) -> None:
-        line = json.dumps(task.to_dict(), ensure_ascii=False) + "\n"
-        with self._lock:
-            if self._tasks_fp is None:
-                raise RuntimeError("SynthCheckpoint must be entered before append_task")
-            self._tasks_fp.write(line)
-            self._tasks_fp.flush()
+        self._tasks_log.append(task.to_dict())
 
     def append_sample(self, sample: GeneratedSample) -> None:
-        line = json.dumps(sample.to_dict(), ensure_ascii=False) + "\n"
-        with self._lock:
-            if self._samples_fp is None:
-                raise RuntimeError("SynthCheckpoint must be entered before append_sample")
-            self._samples_fp.write(line)
-            self._samples_fp.flush()
+        self._samples_log.append(sample.to_dict())
+
+    def append_failed_task(self, task_id: str, reason: str) -> None:
+        self._failed_log.append({"task_id": task_id, "reason": reason[:300]})

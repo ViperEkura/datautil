@@ -1,18 +1,22 @@
-"""OpenAI-compatible tool-calling & chat client with rate limiting, retries, and budget tracking."""
+"""OpenAI-compatible tool-calling & chat client backed by shared retry/rate-limit/usage primitives."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import os
 import re
-import threading
-import time
 from typing import Any, Sequence
 
-from openai import APIError, OpenAI
+from openai import OpenAI
 
 from datautil.common.errors import DataError
+from datautil.common.llm_client import (
+    RateLimiter,
+    RetryPolicy,
+    UsageCounter,
+    call_with_retry,
+    resolve_api_key,
+)
 from datautil.conversation.synth.config import BudgetConfig, ModelEndpointConfig
 
 _THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
@@ -23,16 +27,12 @@ class BudgetExhaustedError(DataError):
     """Raised when configured request or token budget is reached."""
 
 
-class BudgetTracker:
+class BudgetTracker(UsageCounter):
     """Thread-safe atomic request and token counter with hard budget cutoffs."""
 
     def __init__(self, budget: BudgetConfig) -> None:
+        super().__init__()
         self.budget = budget
-        self._lock = threading.Lock()
-        self.requests = 0
-        self.prompt_tokens = 0
-        self.completion_tokens = 0
-        self.total_tokens = 0
 
     def reserve_request(self) -> None:
         with self._lock:
@@ -51,19 +51,6 @@ class BudgetTracker:
                 )
             self.requests += 1
 
-    def record_usage(self, usage: Any) -> None:
-        if usage is None:
-            return
-        pt = int(getattr(usage, "prompt_tokens", None) or (usage.get("prompt_tokens", 0) if isinstance(usage, dict) else 0))
-        ct = int(getattr(usage, "completion_tokens", None) or (usage.get("completion_tokens", 0) if isinstance(usage, dict) else 0))
-        tt = int(getattr(usage, "total_tokens", None) or (usage.get("total_tokens", 0) if isinstance(usage, dict) else 0))
-        if tt == 0 and (pt or ct):
-            tt = pt + ct
-        with self._lock:
-            self.prompt_tokens += pt
-            self.completion_tokens += ct
-            self.total_tokens += tt
-
     def is_exhausted(self) -> bool:
         with self._lock:
             if self.budget.max_requests is not None and self.requests >= self.budget.max_requests:
@@ -75,32 +62,6 @@ class BudgetTracker:
                 return True
             return False
 
-    def snapshot(self) -> dict[str, int]:
-        with self._lock:
-            return {
-                "requests": self.requests,
-                "prompt_tokens": self.prompt_tokens,
-                "completion_tokens": self.completion_tokens,
-                "total_tokens": self.total_tokens,
-            }
-
-
-class _RateLimiter:
-    def __init__(self, rpm: float | None) -> None:
-        self._interval = (60.0 / rpm) if (rpm is not None and rpm > 0) else 0.0
-        self._lock = threading.Lock()
-        self._next_time = 0.0
-
-    def wait(self) -> None:
-        if self._interval <= 0.0:
-            return
-        with self._lock:
-            now = time.monotonic()
-            sleep_for = max(0.0, self._next_time - now)
-            self._next_time = max(now, self._next_time) + self._interval
-        if sleep_for > 0.0:
-            time.sleep(sleep_for)
-
 
 @dataclass(frozen=True)
 class AssistantTurn:
@@ -109,17 +70,6 @@ class AssistantTurn:
     content: str
     reasoning_content: str | None
     tool_calls: tuple[dict[str, Any], ...]
-
-
-def _resolve_api_key(cfg: ModelEndpointConfig) -> str:
-    if cfg.api_key:
-        return cfg.api_key
-    if cfg.api_key_env:
-        val = os.environ.get(cfg.api_key_env, "")
-        if not val:
-            raise DataError("missing_api_key", f"Environment variable {cfg.api_key_env} is not set")
-        return val
-    return os.environ.get("DATAUTIL_API_KEY") or os.environ.get("OPENAI_API_KEY") or "EMPTY"
 
 
 def split_reasoning_and_content(
@@ -181,10 +131,7 @@ def _extract_tool_calls(message: Any) -> list[dict[str, Any]]:
         cid = (call.get("id") if isinstance(call, dict) else getattr(call, "id", None)) or f"call_{idx + 1}"
         name = fn.get("name") if isinstance(fn, dict) else getattr(fn, "name", "")
         args = fn.get("arguments") if isinstance(fn, dict) else getattr(fn, "arguments", "{}")
-        if isinstance(args, dict):
-            args_str = json.dumps(args, ensure_ascii=False)
-        else:
-            args_str = str(args or "{}")
+        args_str = json.dumps(args, ensure_ascii=False) if isinstance(args, dict) else str(args or "{}")
         if name:
             out.append({"id": str(cid), "name": str(name), "arguments": args_str})
     return out
@@ -203,8 +150,13 @@ class OpenAIToolClient:
         self.config = config
         self.budget = budget
         self._injected = injected_client
-        self._limiter = _RateLimiter(config.rpm)
-        self._api_key = None if injected_client is not None else _resolve_api_key(config)
+        self._limiter = RateLimiter(config.rpm)
+        self._retry = RetryPolicy(max_retries=config.max_retries, retry_backoff=config.retry_backoff)
+        self._api_key = resolve_api_key(
+            api_key=config.api_key,
+            api_key_env=config.api_key_env,
+            has_injected_client=injected_client is not None,
+        )
         self._client: Any = None
 
     def __enter__(self) -> "OpenAIToolClient":
@@ -226,24 +178,37 @@ class OpenAIToolClient:
         self._client = None
 
     def _create_raw(self, body: dict[str, Any]) -> Any:
-        attempt = 0
-        while True:
-            self.budget.reserve_request()
-            self._limiter.wait()
-            try:
-                resp = self._client.chat.completions.create(**body)
-                self.budget.record_usage(getattr(resp, "usage", None))
-                return resp
-            except BudgetExhaustedError:
-                raise
-            except APIError as exc:
-                status = getattr(exc, "status_code", None)
-                retriable = status is None or status in {408, 409, 429} or status >= 500
-                if attempt < self.config.max_retries and retriable:
-                    attempt += 1
-                    time.sleep(self.config.retry_backoff * (2 ** (attempt - 1)))
-                    continue
-                raise DataError("synth_api_error", str(exc)) from exc
+        def _invoke() -> Any:
+            resp = self._client.chat.completions.create(**body)
+            self.budget.record_usage(getattr(resp, "usage", None))
+            return resp
+
+        return call_with_retry(
+            _invoke,
+            policy=self._retry,
+            api_error_code="synth_api_error",
+            rate_limiter=self._limiter,
+            before_attempt=self.budget.reserve_request,
+        )
+
+    def _base_body(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": self.config.model,
+            "temperature": self.config.temperature if temperature is None else float(temperature),
+            "max_tokens": self.config.max_tokens if max_tokens is None else int(max_tokens),
+            "messages": list(messages),
+        }
+        if self.config.reasoning_effort is not None:
+            body["reasoning_effort"] = self.config.reasoning_effort
+        if self.config.extra_body:
+            body["extra_body"] = self.config.extra_body
+        return body
 
     def call_tool(
         self,
@@ -255,16 +220,9 @@ class OpenAIToolClient:
         max_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Force the LLM to invoke ``tool_name`` and return parsed JSON arguments."""
-        body: dict[str, Any] = {
-            "model": self.config.model,
-            "temperature": self.config.temperature if temperature is None else float(temperature),
-            "max_tokens": self.config.max_tokens if max_tokens is None else int(max_tokens),
-            "messages": list(messages),
-            "tools": [tool_schema],
-            "tool_choice": {"type": "function", "function": {"name": tool_name}},
-        }
-        if self.config.extra_body:
-            body["extra_body"] = self.config.extra_body
+        body = self._base_body(messages, temperature=temperature, max_tokens=max_tokens)
+        body["tools"] = [tool_schema]
+        body["tool_choice"] = {"type": "function", "function": {"name": tool_name}}
 
         parse_attempt = 0
         while True:
@@ -272,11 +230,7 @@ class OpenAIToolClient:
             try:
                 msg = resp.choices[0].message
                 calls = _extract_tool_calls(msg)
-                payload: str | None = None
-                for c in calls:
-                    if c["name"] == tool_name:
-                        payload = c["arguments"]
-                        break
+                payload: str | None = next((c["arguments"] for c in calls if c["name"] == tool_name), None)
                 if payload is None and calls:
                     payload = calls[0]["arguments"]
                 if not payload:
@@ -298,26 +252,19 @@ class OpenAIToolClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> AssistantTurn:
-        """Execute a native chat completion capturing reasoning_content and tool_calls."""
-        body: dict[str, Any] = {
-            "model": self.config.model,
-            "temperature": self.config.temperature if temperature is None else float(temperature),
-            "max_tokens": self.config.max_tokens if max_tokens is None else int(max_tokens),
-            "messages": list(messages),
-        }
+        """Execute a native chat completion capturing reasoning_content/reasoning and tool_calls."""
+        body = self._base_body(messages, temperature=temperature, max_tokens=max_tokens)
         if tools:
             body["tools"] = list(tools)
-        if self.config.extra_body:
-            body["extra_body"] = self.config.extra_body
 
         resp = self._create_raw(body)
         msg = resp.choices[0].message
-        raw_content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
-        raw_reason = (
-            msg.get("reasoning_content")
-            if isinstance(msg, dict)
-            else getattr(msg, "reasoning_content", None)
-        )
+        if isinstance(msg, dict):
+            raw_content = msg.get("content")
+            raw_reason = msg.get("reasoning_content") or msg.get("reasoning")
+        else:
+            raw_content = getattr(msg, "content", None)
+            raw_reason = getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
         content, reasoning = split_reasoning_and_content(raw_content, raw_reason)
         calls = tuple(_extract_tool_calls(msg))
         return AssistantTurn(content=content, reasoning_content=reasoning, tool_calls=calls)
