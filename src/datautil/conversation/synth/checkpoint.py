@@ -13,12 +13,20 @@ from datautil.conversation.synth.strategies import TaskSpec
 class SynthCheckpoint:
     """Append-only JSONL checkpoint storing proposed tasks, completed samples, and failed task IDs."""
 
-    def __init__(self, cache_dir: Path, fingerprint: str) -> None:
+    def __init__(
+        self,
+        cache_dir: Path,
+        fingerprint: str,
+        *,
+        tasks_fingerprint: str | None = None,
+    ) -> None:
         self.cache_dir = cache_dir
         self.fingerprint = fingerprint
-        self.tasks_path = cache_dir / f"tasks_{fingerprint}.jsonl"
-        self.samples_path = cache_dir / f"samples_{fingerprint}.jsonl"
-        self.failed_path = cache_dir / f"failed_{fingerprint}.jsonl"
+        self.tasks_fingerprint = tasks_fingerprint or fingerprint
+        self.samples_fingerprint = fingerprint
+        self.tasks_path = cache_dir / f"tasks_{self.tasks_fingerprint}.jsonl"
+        self.samples_path = cache_dir / f"samples_{self.samples_fingerprint}.jsonl"
+        self.failed_path = cache_dir / f"failed_{self.samples_fingerprint}.jsonl"
         self._tasks_log = AppendOnlyJsonlLog(self.tasks_path)
         self._samples_log = AppendOnlyJsonlLog(self.samples_path)
         self._failed_log = AppendOnlyJsonlLog(self.failed_path)

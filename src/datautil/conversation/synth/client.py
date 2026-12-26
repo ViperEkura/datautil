@@ -197,6 +197,7 @@ class OpenAIToolClient:
         *,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        prompt_cache_key: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.config.model,
@@ -206,6 +207,8 @@ class OpenAIToolClient:
         }
         if self.config.reasoning_effort is not None:
             body["reasoning_effort"] = self.config.reasoning_effort
+        if self.config.send_prompt_cache_key and prompt_cache_key:
+            body["prompt_cache_key"] = prompt_cache_key
         if self.config.extra_body:
             body["extra_body"] = self.config.extra_body
         return body
@@ -218,9 +221,12 @@ class OpenAIToolClient:
         tool_name: str,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        prompt_cache_key: str | None = None,
     ) -> dict[str, Any]:
         """Force the LLM to invoke ``tool_name`` and return parsed JSON arguments."""
-        body = self._base_body(messages, temperature=temperature, max_tokens=max_tokens)
+        body = self._base_body(
+            messages, temperature=temperature, max_tokens=max_tokens, prompt_cache_key=prompt_cache_key
+        )
         body["tools"] = [tool_schema]
         body["tool_choice"] = {"type": "function", "function": {"name": tool_name}}
 
@@ -251,9 +257,12 @@ class OpenAIToolClient:
         tools: Sequence[dict[str, Any]] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        prompt_cache_key: str | None = None,
     ) -> AssistantTurn:
         """Execute a native chat completion capturing reasoning_content/reasoning and tool_calls."""
-        body = self._base_body(messages, temperature=temperature, max_tokens=max_tokens)
+        body = self._base_body(
+            messages, temperature=temperature, max_tokens=max_tokens, prompt_cache_key=prompt_cache_key
+        )
         if tools:
             body["tools"] = list(tools)
 

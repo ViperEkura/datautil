@@ -149,6 +149,16 @@ def render_audit_markdown(manifest: dict[str, Any]) -> str:
         lines.append(f"- **Mean score**: `{float(ss.get('mean_score', 0.0)):.4f}`")
         if "mean_ppl" in ss:
             lines.append(f"- **Mean PPL**: `{float(ss.get('mean_ppl', 0.0)):.4f}`")
+        if "escalated" in ss:
+            lines.append(
+                f"- **Cascade escalated**: `{int(ss['escalated']):,}` ({float(ss.get('escalation_rate', 0.0)):.1%})"
+            )
+        usage = ss.get("usage")
+        if isinstance(usage, dict) and usage.get("prompt_tokens", 0) > 0:
+            lines.append(
+                f"- **Prompt tokens / Cached**: `{usage['prompt_tokens']:,}` / "
+                f"`{usage.get('cached_prompt_tokens', 0):,}` ({float(usage.get('prompt_cache_hit_rate', 0.0)):.1%})"
+            )
         lines.append("")
 
     if manifest.get("dedup_drops"):

@@ -12,6 +12,8 @@ from typing import Any, Callable, Sequence
 from openai import OpenAI
 
 from datautil.common.errors import DataError
+from datautil.common.jsonl_store import resolve_shared_cache_dir
+from datautil.common.llm_client import UsageCounter
 from datautil.common.plugins import register_plugin, resolve_script_spec_path
 from datautil.common.progress import ProgressBar
 from datautil.conversation._logp_helpers import (
@@ -98,7 +100,7 @@ class OpenAILogpScorer:
         if isinstance(sp, str) and sp.strip():
             out["score_plugin"] = resolve_script_spec_path(sp, base_dir)
         if "cache_path" not in out and resume:
-            out["cache_path"] = str(cache_dir / "logp_cache.jsonl")
+            out["cache_path"] = str(resolve_shared_cache_dir(cache_dir) / "logp_cache.jsonl")
         out.setdefault("progress", progress)
         return out
 
@@ -126,6 +128,7 @@ class OpenAILogpScorer:
         extra_body: dict[str, Any] | None = None,
         batch_size: int = 8,
         workers: int = 4,
+        rpm: float | None = None,
         timeout: float = 60.0,
         max_retries: int = 3,
         retry_backoff: float = 1.0,
@@ -137,6 +140,7 @@ class OpenAILogpScorer:
         progress: bool = True,
         client: Any | None = None,
     ) -> None:
+        self._rpm = float(rpm) if rpm is not None else None
         resolved_model, resolved_url, resolved_key = resolve_openai_credentials(
             model=model,
             base_url=base_url,
@@ -348,10 +352,10 @@ class OpenAILogpScorer:
         def _fan_out_error(rep: WorkItem, exc: DataError) -> list[tuple[int, LogpResult]]:
             return [(peer.index, self._make_error(peer, exc)) for peer in peers_by_key[rep.cache_key]]
 
+        win = self.config.window_chars
         can_batch = (
             len(reps) > 1
-            and self.config.window_chars is None
-            and all(bool(it.primary) for it in reps)
+            and all(bool(it.primary) and (win is None or len(it.primary) <= win) for it in reps)
         )
         if can_batch:
             try:
@@ -391,6 +395,7 @@ class OpenAILogpScorer:
         cached_hits = 0
         errors = 0
         scored_fresh = 0
+        usage_counter = UsageCounter()
 
         with JsonlScoreCache(self.config.cache_path) as cache:
             for item in items:
@@ -432,13 +437,21 @@ class OpenAILogpScorer:
                     timeout=self.config.timeout,
                     max_retries=self.config.max_retries,
                     retry_backoff=self.config.retry_backoff,
+                    rpm=self._rpm,
+                    usage_counter=usage_counter,
                     injected_client=self._injected_client,
                     openai_cls=OpenAI,
                 )
+                # Split short (batchable) vs sliding-window items and length-bucket short items
+                win = self.config.window_chars
+                short_reps = [it for it in unique_reps if win is None or len(it.primary) <= win]
+                long_reps = [it for it in unique_reps if win is not None and len(it.primary) > win]
+                short_reps.sort(key=lambda it: len(it.primary))
                 chunks = [
-                    unique_reps[i : i + self.config.batch_size]
-                    for i in range(0, len(unique_reps), self.config.batch_size)
+                    short_reps[i : i + self.config.batch_size]
+                    for i in range(0, len(short_reps), self.config.batch_size)
                 ]
+                chunks.extend([it] for it in long_reps)
 
                 def _record_many(pairs: list[tuple[int, LogpResult]], pbar: ProgressBar) -> None:
                     nonlocal errors, scored_fresh, cached_hits
@@ -482,6 +495,7 @@ class OpenAILogpScorer:
             "errors": errors,
             "mean_score": round(sum(scores) / max(1, len(scores)), 4),
             "mean_ppl": round(sum(ppls) / max(1, len(ppls)), 4) if ppls else 0.0,
+            "usage": usage_counter.snapshot(),
         }
         if self.config.details_path is not None:
             write_logp_details(final_results, self.config.details_path)

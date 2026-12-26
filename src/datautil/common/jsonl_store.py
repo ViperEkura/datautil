@@ -3,18 +3,38 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable, Iterator, TextIO
 
 
-class AppendOnlyJsonlLog:
-    """Thread-safe append-only JSONL file with corrupted-line tolerance on read."""
+def resolve_shared_cache_dir(default_dir: Path) -> Path:
+    """Return ``DATAUTIL_CACHE_DIR`` when configured so caches reuse across runs, else ``default_dir``."""
+    raw = os.environ.get("DATAUTIL_CACHE_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return default_dir
 
-    def __init__(self, path: Path | None) -> None:
+
+class AppendOnlyJsonlLog:
+    """Thread-safe append-only JSONL file with buffered flush and corrupted-line tolerance on read."""
+
+    def __init__(
+        self,
+        path: Path | None,
+        *,
+        flush_every: int = 16,
+        flush_interval: float = 0.5,
+    ) -> None:
         self.path = path
+        self.flush_every = max(1, int(flush_every))
+        self.flush_interval = max(0.0, float(flush_interval))
         self._lock = threading.Lock()
         self._fp: TextIO | None = None
+        self._pending_writes = 0
+        self._last_flush = 0.0
 
     def clear(self) -> None:
         if self.path is not None and self.path.exists():
@@ -40,6 +60,8 @@ class AppendOnlyJsonlLog:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fp = self.path.open("a", encoding="utf-8", newline="\n")
+        self._pending_writes = 0
+        self._last_flush = time.monotonic()
 
     def append(self, obj: dict[str, Any]) -> None:
         if self._fp is None:
@@ -49,13 +71,29 @@ class AppendOnlyJsonlLog:
             if self._fp is None:
                 return
             self._fp.write(line)
-            self._fp.flush()
+            self._pending_writes += 1
+            now = time.monotonic()
+            if self._pending_writes >= self.flush_every or (
+                self.flush_interval > 0.0 and (now - self._last_flush) >= self.flush_interval
+            ):
+                self._fp.flush()
+                self._pending_writes = 0
+                self._last_flush = now
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._fp is not None and self._pending_writes > 0:
+                self._fp.flush()
+                self._pending_writes = 0
+                self._last_flush = time.monotonic()
 
     def close(self) -> None:
-        if self._fp is not None:
-            self._fp.flush()
-            self._fp.close()
-            self._fp = None
+        with self._lock:
+            if self._fp is not None:
+                self._fp.flush()
+                self._fp.close()
+                self._fp = None
+                self._pending_writes = 0
 
     def __enter__(self) -> "AppendOnlyJsonlLog":
         self.open_append()

@@ -43,8 +43,10 @@ def _run_classify(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         "DATAUTIL_API_BASE_URL", "https://api.openai.com/v1"
     )
     labels = load_labels(args.labels, args.scheme)
+    shared_cache = os.environ.get("DATAUTIL_CACHE_DIR", "").strip()
+    cache_path = (Path(shared_cache).expanduser().resolve() / "classify_cache.jsonl") if shared_cache else None
     classifier = OpenAICompatibleClassifier(
-        base_url, model, api_key, max_retries=max_retries
+        base_url, model, api_key, max_retries=max_retries, cache_path=cache_path
     )
     prompt = classifier.build_prompt(labels, args.scheme)
     labels_hash = hashlib.sha256(

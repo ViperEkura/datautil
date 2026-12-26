@@ -359,7 +359,7 @@ class JsonlScoreCache:
 
 
 class CompletionsLogpClient:
-    """OpenAI-compatible ``/v1/completions`` transport with retries and max_tokens=0->1 fallback."""
+    """OpenAI-compatible ``/v1/completions`` transport with retries, rate limiting, usage tracking, and max_tokens=0->1 fallback."""
 
     def __init__(
         self,
@@ -375,10 +375,12 @@ class CompletionsLogpClient:
         timeout: float = 60.0,
         max_retries: int = 3,
         retry_backoff: float = 1.0,
+        rpm: float | None = None,
+        usage_counter: Any | None = None,
         injected_client: Any | None = None,
         openai_cls: Any = OpenAI,
     ) -> None:
-        from datautil.common.llm_client import RetryPolicy
+        from datautil.common.llm_client import RateLimiter, RetryPolicy
 
         self.model = model
         self.base_url = base_url
@@ -393,6 +395,8 @@ class CompletionsLogpClient:
         self.max_retries = int(max_retries)
         self.retry_backoff = float(retry_backoff)
         self._retry = RetryPolicy(max_retries=self.max_retries, retry_backoff=self.retry_backoff)
+        self._limiter = RateLimiter(rpm)
+        self._usage = usage_counter
         self._injected_client = injected_client
         self._openai_cls = openai_cls
         self._client: Any = None
@@ -434,7 +438,11 @@ class CompletionsLogpClient:
             }
             if self.extra_body:
                 body["extra_body"] = self.extra_body
+            if self._usage is not None:
+                self._usage.increment_requests()
             response = self._client.completions.create(**body)
+            if self._usage is not None:
+                self._usage.record_usage(getattr(response, "usage", None))
             choices = response.choices
             if len(choices) != len(prompts):
                 raise DataError(
@@ -459,6 +467,7 @@ class CompletionsLogpClient:
             api_error_code="logp_api_error",
             response_error_code="logp_response",
             location=location,
+            rate_limiter=self._limiter,
             on_api_error=_on_api_error,
         )
 

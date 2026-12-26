@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
+import threading
 from typing import Any, Callable, Protocol, Sequence
 import uuid
 
@@ -14,13 +16,16 @@ from datautil.conversation.synth._filler_schema import (
     SUBMIT_TOOL_OUTPUT_TOOL,
     GeneratedSample,
     build_lineage,
+    canonical_tools,
+    canonical_tools_json,
+    merge_incremental_messages,
     normalize_messages,
     select_active_tools,
     validate_generated_sample,
 )
 from datautil.conversation.synth.client import OpenAIToolClient
 from datautil.conversation.synth.config import FillerConfig
-from datautil.conversation.synth.strategies import TaskSpec, normalize_tool_schema
+from datautil.conversation.synth.strategies import TaskSpec
 
 __all__ = [
     "GeneratedSample",
@@ -61,6 +66,10 @@ def _run_verifiers(
     return errs
 
 
+def _prefix_cache_id(prefix_blob: str) -> str:
+    return "synth-" + hashlib.sha256(prefix_blob.encode("utf-8")).hexdigest()[:16]
+
+
 class ToolFillFiller:
     """Fills complete thinking + tool-call SFT trajectories via forced submit_sft_sample tool call."""
 
@@ -72,6 +81,59 @@ class ToolFillFiller:
         self.config = config
         self.prompt_model_name = prompt_model_name
         self._verifiers = load_verifiers(config.verifiers)
+        self._tool_group_lock = threading.Lock()
+        self._cached_tool_group: list[dict[str, Any]] = []
+        self._tool_group_uses = 0
+        self._static_system_prompt = self._build_static_system_prompt()
+
+    def _build_static_system_prompt(self) -> str:
+        """Build a 100% static system prompt so every call shares the exact same KV prefix."""
+        reqs: list[str] = [
+            "Call submit_sft_sample with a valid OpenAI-format conversation.",
+            "Preserve the user's task prompt faithfully.",
+        ]
+        if self.config.incremental_output:
+            reqs.append(
+                "To save tokens, do NOT repeat provided `tools` schemas or the initial `user` message; "
+                "submit only the `assistant` and `tool` turns (unless generating a multi-turn conversation)."
+            )
+        if self.config.require_thinking:
+            reqs.append("Every assistant turn MUST include clear, step-by-step reasoning in `reasoning_content`.")
+        elif self.config.forbid_thinking:
+            reqs.append("Do NOT emit `reasoning_content` or `<think>` tags; answer directly.")
+        if self.config.allow_tool_calls:
+            reqs.append(
+                "When using tools, emit `tool_calls` with valid JSON object string `arguments`, "
+                'follow each assistant tool-calling turn immediately with matching `role: "tool"` responses '
+                "having identical `tool_call_id`, and end with a final assistant answer."
+            )
+        else:
+            reqs.append("Do NOT emit `tool_calls` or `tool` role messages.")
+        if self.config.system_prompt:
+            reqs.append(f"Default system prompt for the sample: {self.config.system_prompt}")
+        return (
+            "You are an SFT trajectory synthesizer. Produce accurate, high-signal trajectories "
+            "strictly via the submit_sft_sample tool.\n\nRequirements:\n- " + "\n- ".join(reqs)
+        )
+
+    def _resolve_tools(
+        self, task: TaskSpec, tool_pool: Sequence[dict[str, Any]], rng: random.Random
+    ) -> list[dict[str, Any]]:
+        if not self.config.allow_tool_calls:
+            return []
+        if task.tools:
+            return canonical_tools(task.tools)
+        if not tool_pool:
+            return []
+        reuse = max(1, int(self.config.tool_group_reuse))
+        if reuse <= 1:
+            return select_active_tools(task, tool_pool, True, rng)
+        with self._tool_group_lock:
+            if not self._cached_tool_group or self._tool_group_uses >= reuse:
+                self._cached_tool_group = select_active_tools(task, tool_pool, True, rng)
+                self._tool_group_uses = 0
+            self._tool_group_uses += 1
+            return list(self._cached_tool_group)
 
     def fill(
         self,
@@ -82,67 +144,49 @@ class ToolFillFiller:
         rng: random.Random,
     ) -> GeneratedSample:
         del simulator_client
-        active_tools = select_active_tools(task, tool_pool, self.config.allow_tool_calls, rng)
+        active_tools = self._resolve_tools(task, tool_pool, rng)
         sys_prompt = task.system_prompt or self.config.system_prompt
         source_text = str(task.metadata.get("source_text") or "").strip()
 
-        requirements: list[str] = [
-            "Call submit_sft_sample with a complete, valid OpenAI-format conversation.",
-            "Preserve the user's task prompt faithfully in the user message.",
-        ]
-        if self.config.require_thinking:
-            requirements.append(
-                "Every assistant turn MUST include clear, step-by-step reasoning in `reasoning_content`."
-            )
-        elif self.config.forbid_thinking:
-            requirements.append("Do NOT emit `reasoning_content` or `<think>` tags; answer directly.")
-        if self.config.allow_tool_calls:
-            if active_tools:
-                requirements.append(
-                    "Use the provided tools via `tool_calls` (with valid JSON object string `arguments`), "
-                    'follow each assistant tool-calling turn immediately with matching `role: "tool"` responses '
-                    "having identical `tool_call_id`, and end with a final assistant answer."
-                )
-            else:
-                requirements.append(
-                    "If tools help solve the task, declare their OpenAI schemas in `tools` and invoke them with "
-                    "matching `tool_call_id` tool responses before the final assistant answer."
-                )
-        else:
-            requirements.append("Do NOT emit `tool_calls` or `tool` role messages.")
-        if sys_prompt:
-            requirements.append(f"Include this system prompt as the first message: {sys_prompt}")
-
-        user_parts = [f"Task prompt:\n{task.user_prompt}"]
+        # Prefix-cache friendly layout: shared canonical tools -> shared source passage -> per-task prompt LAST
+        tools_blob = canonical_tools_json(active_tools)
+        shared_parts: list[str] = []
+        if tools_blob:
+            shared_parts.append(f"Provided tools:\n{tools_blob}")
         if source_text:
-            user_parts.append(f"Grounded source passage:\n{source_text[: self.config.max_source_chars]}")
-        if active_tools:
-            user_parts.append(f"Provided tools:\n{json.dumps(active_tools, ensure_ascii=False)}")
-        user_parts.append("Requirements:\n- " + "\n- ".join(requirements))
+            shared_parts.append(f"Grounded source passage:\n{source_text[: self.config.max_source_chars]}")
+        if task.system_prompt and task.system_prompt != self.config.system_prompt:
+            shared_parts.append(f"Sample system prompt:\n{task.system_prompt}")
+
+        user_parts = [*shared_parts, f"Task prompt:\n{task.user_prompt}"]
+        cache_key = _prefix_cache_id(
+            f"{self._static_system_prompt}\n{tools_blob}\n{source_text[:512]}"
+        )
 
         convo: list[dict[str, Any]] = [
-            {
-                "role": "system",
-                "content": (
-                    "You are an SFT trajectory synthesizer. Produce accurate, high-signal trajectories "
-                    "strictly via the submit_sft_sample tool."
-                ),
-            },
+            {"role": "system", "content": self._static_system_prompt},
             {"role": "user", "content": "\n\n".join(user_parts)},
         ]
 
         last_errors: list[str] = []
         for attempt in range(self.config.max_retries + 1):
             payload = teacher_client.call_tool(
-                convo, tool_schema=SUBMIT_SFT_SAMPLE_TOOL, tool_name="submit_sft_sample"
+                convo,
+                tool_schema=SUBMIT_SFT_SAMPLE_TOOL,
+                tool_name="submit_sft_sample",
+                prompt_cache_key=cache_key,
             )
             raw_tools = payload.get("tools")
             sample_tools = (
-                [nt for t in raw_tools if (nt := normalize_tool_schema(t)) is not None]
+                canonical_tools(raw_tools)
                 if isinstance(raw_tools, list) and raw_tools
                 else list(active_tools)
             )
             messages = normalize_messages(payload.get("messages") or [], thinking_format=self.config.thinking_format)
+            if self.config.incremental_output:
+                messages = merge_incremental_messages(
+                    messages, system_prompt=sys_prompt, user_prompt=task.user_prompt
+                )
             errors = validate_generated_sample(
                 messages,
                 sample_tools,
@@ -190,11 +234,33 @@ class InteractiveToolFiller:
         self.config = config
         self.prompt_model_name = prompt_model_name
         self._verifiers = load_verifiers(config.verifiers)
+        self._tool_group_lock = threading.Lock()
+        self._cached_tool_group: list[dict[str, Any]] = []
+        self._tool_group_uses = 0
         self._executor: Callable[..., Any] | None = (
             resolve_plugin_factory("synth_filler", config.tool_executor, default_script_attr="execute")
             if config.tool_executor
             else None
         )
+
+    def _resolve_tools(
+        self, task: TaskSpec, tool_pool: Sequence[dict[str, Any]], rng: random.Random
+    ) -> list[dict[str, Any]]:
+        if not self.config.allow_tool_calls:
+            return []
+        if task.tools:
+            return canonical_tools(task.tools)
+        if not tool_pool:
+            return []
+        reuse = max(1, int(self.config.tool_group_reuse))
+        if reuse <= 1:
+            return select_active_tools(task, tool_pool, True, rng)
+        with self._tool_group_lock:
+            if not self._cached_tool_group or self._tool_group_uses >= reuse:
+                self._cached_tool_group = select_active_tools(task, tool_pool, True, rng)
+                self._tool_group_uses = 0
+            self._tool_group_uses += 1
+            return list(self._cached_tool_group)
 
     def _run_tool(
         self,
@@ -208,6 +274,8 @@ class InteractiveToolFiller:
             parsed_args = json.loads(args_str) if args_str else {}
             out = self._executor(name, parsed_args)
             return out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
+        tools_blob = canonical_tools_json(tools)
+        # Prefix-cache friendly: put canonical Available tools BEFORE dynamic Task context and Arguments
         sim_messages = [
             {
                 "role": "system",
@@ -219,14 +287,17 @@ class InteractiveToolFiller:
             {
                 "role": "user",
                 "content": (
+                    f"Available tools: {tools_blob}\n"
                     f"Task context: {task.user_prompt}\n"
-                    f"Available tools: {json.dumps(list(tools), ensure_ascii=False)}\n"
                     f"Tool invoked: {name}\nArguments: {args_str}"
                 ),
             },
         ]
         res = simulator_client.call_tool(
-            sim_messages, tool_schema=SUBMIT_TOOL_OUTPUT_TOOL, tool_name="submit_tool_output"
+            sim_messages,
+            tool_schema=SUBMIT_TOOL_OUTPUT_TOOL,
+            tool_name="submit_tool_output",
+            prompt_cache_key=_prefix_cache_id(f"sim\n{tools_blob}"),
         )
         return str(res.get("output") or "{}")
 
@@ -237,11 +308,15 @@ class InteractiveToolFiller:
         task: TaskSpec,
         teacher_client: OpenAIToolClient,
         simulator_client: OpenAIToolClient,
+        *,
+        cache_key: str,
     ) -> None:
         for _round in range(self.config.max_tool_rounds):
             api_msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
             turn = teacher_client.chat_completion(
-                api_msgs, tools=active_tools if (self.config.allow_tool_calls and active_tools) else None
+                api_msgs,
+                tools=active_tools if (self.config.allow_tool_calls and active_tools) else None,
+                prompt_cache_key=cache_key,
             )
             asst_msg: dict[str, Any] = {"role": "assistant", "content": turn.content}
             if turn.reasoning_content:
@@ -264,7 +339,7 @@ class InteractiveToolFiller:
         else:
             if messages and messages[-1]["role"] == "tool":
                 api_msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
-                final_turn = teacher_client.chat_completion(api_msgs, tools=None)
+                final_turn = teacher_client.chat_completion(api_msgs, tools=None, prompt_cache_key=cache_key)
                 final_msg: dict[str, Any] = {"role": "assistant", "content": final_turn.content}
                 if final_turn.reasoning_content:
                     final_msg["reasoning_content"] = final_turn.reasoning_content
@@ -302,15 +377,18 @@ class InteractiveToolFiller:
         tool_pool: Sequence[dict[str, Any]],
         rng: random.Random,
     ) -> GeneratedSample:
-        active_tools = select_active_tools(task, tool_pool, self.config.allow_tool_calls, rng)
+        active_tools = self._resolve_tools(task, tool_pool, rng)
+        # Prefix-cache friendly: put static system prompt & fixed instructions BEFORE per-task source passage
         sys_parts: list[str] = []
         if task.system_prompt or self.config.system_prompt:
             sys_parts.append(str(task.system_prompt or self.config.system_prompt))
+        if self.config.require_thinking:
+            sys_parts.append("Think carefully step-by-step before responding or invoking tools.")
         source_text = str(task.metadata.get("source_text") or "").strip()
         if source_text:
             sys_parts.append(f"Reference passage:\n{source_text[: self.config.max_source_chars]}")
-        if self.config.require_thinking:
-            sys_parts.append("Think carefully step-by-step before responding or invoking tools.")
+        sys_content = "\n\n".join(sys_parts)
+        cache_key = _prefix_cache_id(f"int\n{canonical_tools_json(active_tools)}\n{sys_content[:512]}")
 
         raw_followups = task.metadata.get("followup_prompts")
         followups = [str(x).strip() for x in raw_followups if str(x).strip()] if isinstance(raw_followups, list) else []
@@ -321,23 +399,58 @@ class InteractiveToolFiller:
         )
 
         last_errors: list[str] = []
-        for _attempt in range(self.config.max_retries + 1):
-            messages: list[dict[str, Any]] = []
-            if sys_parts:
-                messages.append({"role": "system", "content": "\n\n".join(sys_parts)})
-            messages.append({"role": "user", "content": task.user_prompt})
-            self._run_assistant_turn(messages, active_tools, task, teacher_client, simulator_client)
-
-            for turn_idx in range(1, planned_turns):
-                next_user = (
-                    followups[turn_idx - 1]
-                    if turn_idx - 1 < len(followups)
-                    else self._simulate_user_followup(messages, task, simulator_client)
+        messages: list[dict[str, Any]] = []
+        for attempt in range(self.config.max_retries + 1):
+            has_prior_work = any(m.get("role") == "tool" for m in messages[:-1]) or (
+                sum(1 for m in messages[:-1] if m.get("role") == "assistant") >= 1
+            )
+            can_repair_last = (
+                attempt > 0
+                and self.config.repair_last_turn_only
+                and has_prior_work
+                and messages[-1].get("role") == "assistant"
+                and not messages[-1].get("tool_calls")
+            )
+            if can_repair_last:
+                # Preserve all preceding turns & tool outputs (reuses KV prefix cache and skips re-running tools)
+                prefix_msgs = list(messages[:-1])
+                repair_api = [{k: v for k, v in m.items() if k != "reasoning_content"} for m in messages]
+                repair_api.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous final response failed validation:\n- "
+                            + "\n- ".join(last_errors)
+                            + "\nProvide a corrected final assistant response directly answering the last turn."
+                        ),
+                    }
                 )
-                if not next_user:
-                    break
-                messages.append({"role": "user", "content": next_user})
-                self._run_assistant_turn(messages, active_tools, task, teacher_client, simulator_client)
+                rep_turn = teacher_client.chat_completion(repair_api, tools=None, prompt_cache_key=cache_key)
+                rep_msg: dict[str, Any] = {"role": "assistant", "content": rep_turn.content}
+                if rep_turn.reasoning_content:
+                    rep_msg["reasoning_content"] = rep_turn.reasoning_content
+                messages = [*prefix_msgs, rep_msg]
+            else:
+                messages = []
+                if sys_content:
+                    messages.append({"role": "system", "content": sys_content})
+                messages.append({"role": "user", "content": task.user_prompt})
+                self._run_assistant_turn(
+                    messages, active_tools, task, teacher_client, simulator_client, cache_key=cache_key
+                )
+
+                for turn_idx in range(1, planned_turns):
+                    next_user = (
+                        followups[turn_idx - 1]
+                        if turn_idx - 1 < len(followups)
+                        else self._simulate_user_followup(messages, task, simulator_client)
+                    )
+                    if not next_user:
+                        break
+                    messages.append({"role": "user", "content": next_user})
+                    self._run_assistant_turn(
+                        messages, active_tools, task, teacher_client, simulator_client, cache_key=cache_key
+                    )
 
             norm_msgs = normalize_messages(messages, thinking_format=self.config.thinking_format)
             errors = validate_generated_sample(

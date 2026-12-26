@@ -93,12 +93,18 @@ class UsageCounter:
             self.reasoning_tokens += rt
             self.total_tokens += tt
 
-    def snapshot(self) -> dict[str, int]:
+    def cache_hit_rate(self) -> float:
         with self._lock:
+            return round(self.cached_prompt_tokens / self.prompt_tokens, 4) if self.prompt_tokens > 0 else 0.0
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            hit_rate = round(self.cached_prompt_tokens / self.prompt_tokens, 4) if self.prompt_tokens > 0 else 0.0
             return {
                 "requests": self.requests,
                 "prompt_tokens": self.prompt_tokens,
                 "cached_prompt_tokens": self.cached_prompt_tokens,
+                "prompt_cache_hit_rate": hit_rate,
                 "completion_tokens": self.completion_tokens,
                 "reasoning_tokens": self.reasoning_tokens,
                 "total_tokens": self.total_tokens,
