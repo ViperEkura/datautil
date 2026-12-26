@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 import json
 from pathlib import Path
 import random
 from typing import Any, Callable, Sequence
 
 from datautil.common.errors import DataError
+from datautil.common.progress import ProgressBar
 from datautil.conversation.decontamination import ReferenceIndex, collect_reference_files
 from datautil.conversation.model import DatasetRecord
 from datautil.conversation.text import project_record_text
@@ -324,3 +326,292 @@ def write_sharded(
                 writer.write(normalize_parquet_row(item) if fmt == "parquet" else item)
         written_paths.append(str(fpath))
     return written_paths
+
+
+def _clean_and_annotate_chunk(
+    args: tuple[
+        list[DatasetRecord],
+        list[dict[str, Any]],
+        str,
+        str,
+        str,
+        float,
+        tuple[str, ...],
+    ]
+) -> tuple[list[DatasetRecord], list[dict[str, Any]], int]:
+    from datautil.conversation.cleaning import apply_rules
+    from datautil.conversation.metadata import extract_record_metadata
+
+    chunk, rules, sname, domain, lang, priority, forbidden = args
+    kept_recs: list[DatasetRecord] = []
+    kept_meta: list[dict[str, Any]] = []
+    dropped = 0
+    for rec in chunk:
+        if rules:
+            cleaned, _ = apply_rules(rec, rules)
+            if cleaned is None:
+                dropped += 1
+                continue
+            rec = cleaned
+        meta = extract_record_metadata(
+            rec,
+            source=sname,
+            domain=domain,
+            lang=lang,
+            forbidden_tokens=forbidden,
+        )
+        meta["priority"] = priority
+        kept_recs.append(rec)
+        kept_meta.append(meta)
+    return kept_recs, kept_meta, dropped
+
+
+def run_clean_stage(
+    cfg: dict[str, Any],
+    *,
+    clean_cfg: dict[str, Any],
+    base_dir: Path,
+    default_on_invalid: str,
+    forbidden: tuple[str, ...],
+    use_resume: bool,
+    show_progress: bool,
+    token_counter: Callable[[str], int] | None,
+    clean_records_path: Path,
+    clean_meta_path: Path,
+    clean_stats_path: Path,
+    build_domain_rules_fn: Callable[[dict[str, Any], str], list[dict[str, Any]]],
+    expand_source_paths_fn: Callable[[Path], list[Path]],
+    resolve_path_fn: Callable[[Path, str], Path],
+) -> tuple[list[DatasetRecord], list[dict[str, Any]], int, int, dict[str, int]]:
+    """Stage 1: load cached clean output or ingest, clean, and annotate all recipe sources."""
+    from datautil.conversation.cleaning import apply_rules
+    from datautil.conversation.metadata import extract_record_metadata
+    from datautil.conversation.reader import read_records
+
+    if (
+        use_resume
+        and token_counter is None
+        and clean_records_path.exists()
+        and clean_meta_path.exists()
+        and clean_stats_path.exists()
+    ):
+        records, metadata, c_stats = load_clean_stage_cache(
+            records_path=clean_records_path,
+            meta_path=clean_meta_path,
+            stats_path=clean_stats_path,
+        )
+        return (
+            records,
+            metadata,
+            int(c_stats["total_raw"]),
+            int(c_stats["clean_dropped"]),
+            dict(c_stats.get("invalid_counts") or {}),
+        )
+
+    records: list[DatasetRecord] = []
+    metadata: list[dict[str, Any]] = []
+    total_raw = 0
+    clean_dropped = 0
+    invalid_counts: dict[str, int] = {}
+
+    workers = max(1, int(cfg.get("workers", 1)))
+    num_sources = len(cfg["sources"])
+    pool = (
+        ProcessPoolExecutor(max_workers=workers)
+        if (workers > 1 and token_counter is None)
+        else None
+    )
+    try:
+        for s_idx, src in enumerate(cfg["sources"], start=1):
+            sname = str(src["name"])
+            domain = str(src.get("domain", "general"))
+            lang = str(src.get("lang", "auto"))
+            priority = float(src.get("priority", 0.0))
+            max_records = src.get("max_records")
+            fmt_hint = src.get("format")
+            if fmt_hint == "openai":
+                fmt_hint = "openai-messages"
+            rules = build_domain_rules_fn(clean_cfg, domain)
+            src_paths = expand_source_paths_fn(resolve_path_fn(base_dir, str(src["path"])))
+
+            with ProgressBar(
+                f"1/5 clean {s_idx}/{num_sources} {sname}",
+                enabled=show_progress,
+            ) as pbar:
+                raw_batch: list[DatasetRecord] = []
+                pending_futures = []
+                taken = 0
+                chunk_size = 512
+
+                def _flush_pending(drain_all: bool = False) -> None:
+                    nonlocal clean_dropped
+                    limit = 0 if drain_all else (workers * 2)
+                    while len(pending_futures) > limit:
+                        fut = pending_futures.pop(0)
+                        k_recs, k_meta, drp = fut.result()
+                        records.extend(k_recs)
+                        metadata.extend(k_meta)
+                        clean_dropped += drp
+                        pbar.update(len(k_recs) + drp)
+
+                src_on_invalid = str(src.get("on_invalid", default_on_invalid))
+                for spath in src_paths:
+                    for rec in read_records(
+                        str(spath),
+                        format_name=fmt_hint,
+                        on_invalid=src_on_invalid,
+                        invalid_counts=invalid_counts,
+                    ):
+                        if max_records is not None and taken >= int(max_records):
+                            break
+                        total_raw += 1
+                        taken += 1
+                        if pool is not None:
+                            raw_batch.append(rec)
+                            if len(raw_batch) >= chunk_size:
+                                pending_futures.append(
+                                    pool.submit(
+                                        _clean_and_annotate_chunk,
+                                        (raw_batch, rules, sname, domain, lang, priority, forbidden),
+                                    )
+                                )
+                                raw_batch = []
+                                _flush_pending(drain_all=False)
+                        else:
+                            if rules:
+                                cleaned, _ = apply_rules(rec, rules)
+                                if cleaned is None:
+                                    clean_dropped += 1
+                                    pbar.update(1)
+                                    continue
+                                rec = cleaned
+                            meta = extract_record_metadata(
+                                rec,
+                                source=sname,
+                                domain=domain,
+                                lang=lang,
+                                token_counter=token_counter,
+                                forbidden_tokens=forbidden,
+                            )
+                            meta["priority"] = priority
+                            records.append(rec)
+                            metadata.append(meta)
+                            pbar.update(1)
+                if pool is not None:
+                    if raw_batch:
+                        pending_futures.append(
+                            pool.submit(
+                                _clean_and_annotate_chunk,
+                                (raw_batch, rules, sname, domain, lang, priority, forbidden),
+                            )
+                        )
+                        raw_batch = []
+                    _flush_pending(drain_all=True)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    if use_resume and token_counter is None:
+        save_clean_stage_cache(
+            records,
+            metadata,
+            {
+                "total_raw": total_raw,
+                "clean_dropped": clean_dropped,
+                "invalid_counts": invalid_counts,
+            },
+            records_path=clean_records_path,
+            meta_path=clean_meta_path,
+            stats_path=clean_stats_path,
+        )
+    return records, metadata, total_raw, clean_dropped, invalid_counts
+
+
+def run_pool_stage(
+    records: list[DatasetRecord],
+    metadata: list[dict[str, Any]],
+    *,
+    clean_cfg: dict[str, Any],
+    dedup_cfg: dict[str, Any],
+    decontam_cfg: dict[str, Any],
+    annotate_cfg: dict[str, Any],
+    base_dir: Path,
+    cache_dir: Path,
+    use_resume: bool,
+    show_progress: bool,
+    embedding_backend: Any,
+    decontam_fn: Callable[[list[DatasetRecord], list[int], dict[str, Any], Path], set[int]],
+    resolve_path_fn: Callable[[Path, str], Path],
+) -> tuple[list[DatasetRecord], list[dict[str, Any]], dict[str, Any]]:
+    """Stage 2-4: apply length clip, dedup, decontamination, and optional scoring in cost-optimal order."""
+    from datautil.conversation.dedup_policy import run_dedup_policy, validate_dedup_policy
+    from datautil.conversation.length_clip import apply_length_clip
+
+    records, metadata, length_clip_dropped, length_clip_report = apply_length_clip(
+        records, metadata, clean_cfg.get("length_clip")
+    )
+    policy = validate_dedup_policy(dedup_cfg, "dedup")
+    if dedup_uses_quality_score(policy):
+        with ProgressBar("2/5 decontam", total=len(records), enabled=show_progress) as dcpbar:
+            decontam_hits_set = decontam_fn(records, list(range(len(records))), decontam_cfg, base_dir)
+            dcpbar.update(len(records), note=f"hits={len(decontam_hits_set):,}")
+        if decontam_hits_set:
+            records = [r for i, r in enumerate(records) if i not in decontam_hits_set]
+            metadata = [m for i, m in enumerate(metadata) if i not in decontam_hits_set]
+
+        scorer_stats = run_scorer_stage(
+            records,
+            metadata,
+            annotate_cfg,
+            base_dir=base_dir,
+            cache_dir=cache_dir,
+            use_resume=use_resume,
+            show_progress=show_progress,
+            resolve_path_fn=resolve_path_fn,
+        )
+
+        with ProgressBar("3/5 dedup", total=len(records), enabled=show_progress) as dpbar:
+            dedup_res = run_dedup_policy(
+                records, metadata, policy, embedding_backend=embedding_backend
+            )
+            dpbar.update(len(records), note=f"kept={dedup_res.total_kept:,}")
+        pool_records = [records[i] for i in dedup_res.kept_indices]
+        pool_meta = [metadata[i] for i in dedup_res.kept_indices]
+    else:
+        with ProgressBar("2/5 dedup", total=len(records), enabled=show_progress) as dpbar:
+            dedup_res = run_dedup_policy(
+                records, metadata, policy, embedding_backend=embedding_backend
+            )
+            dpbar.update(len(records), note=f"kept={dedup_res.total_kept:,}")
+        active = dedup_res.kept_indices
+
+        with ProgressBar("3/5 decontam", total=len(active), enabled=show_progress) as dcpbar:
+            decontam_hits_set = decontam_fn(records, active, decontam_cfg, base_dir)
+            dcpbar.update(len(active), note=f"hits={len(decontam_hits_set):,}")
+        if decontam_hits_set:
+            active = [i for i in active if i not in decontam_hits_set]
+
+        pool_records = [records[i] for i in active]
+        pool_meta = [metadata[i] for i in active]
+
+        scorer_stats = run_scorer_stage(
+            pool_records,
+            pool_meta,
+            annotate_cfg,
+            base_dir=base_dir,
+            cache_dir=cache_dir,
+            use_resume=use_resume,
+            show_progress=show_progress,
+            resolve_path_fn=resolve_path_fn,
+        )
+
+    stage_stats: dict[str, Any] = {
+        "length_clip_dropped": length_clip_dropped,
+        "length_clip_report": length_clip_report,
+        "dedup_drops": dedup_res.dropped_by_stage,
+        "decontam_hits": len(decontam_hits_set),
+    }
+    if scorer_stats is not None:
+        stage_stats["scorer_stats"] = scorer_stats
+    return pool_records, pool_meta, stage_stats
+

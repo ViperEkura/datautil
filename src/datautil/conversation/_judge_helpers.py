@@ -7,7 +7,7 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Any, Sequence
+from typing import Any, Protocol, Sequence
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -459,3 +459,164 @@ def write_judge_details(results: Sequence[JudgeResult], path: Path) -> None:
         with path.open("w", encoding="utf-8", newline="\n") as fh:
             for r in results:
                 fh.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
+
+
+class _JudgeMode(Protocol):
+    """Internal scoring-mode strategy encapsulating tool vs. logprob differences."""
+
+    name: str
+
+    def resolve_max_tokens(self, requested: int) -> int: ...
+    def rubric_fields(self) -> dict[str, Any]: ...
+    def build_default_prompt(self) -> str: ...
+    def format_user_input(self, rendered: str) -> str: ...
+    def apply_request_params(self, body: dict[str, Any]) -> None: ...
+    def parse_choice(
+        self, choice: Any
+    ) -> tuple[float, dict[str, float], str, dict[str, float] | None]: ...
+    def replay_cache_hit(
+        self, hit: dict[str, Any]
+    ) -> tuple[float, dict[str, float], str]: ...
+
+
+@dataclass(frozen=True)
+class _ToolJudgeMode:
+    tool_name: str
+    tool_schema: dict[str, Any]
+    scale_min: float
+    scale_max: float
+    criteria: dict[str, tuple[float, str]]
+    name: str = "tool"
+
+    def resolve_max_tokens(self, requested: int) -> int:
+        return int(requested)
+
+    def rubric_fields(self) -> dict[str, Any]:
+        return {
+            "scale_min": self.scale_min,
+            "scale_max": self.scale_max,
+            "tool_schema": self.tool_schema,
+        }
+
+    def build_default_prompt(self) -> str:
+        if not self.criteria:
+            return DEFAULT_SINGLE_SCORE_PROMPT.format(
+                tool_name=self.tool_name, scale_min=self.scale_min, scale_max=self.scale_max
+            )
+        lines = [
+            f"- {name} (weight {weight:g})" + (f": {desc}" if desc else "")
+            for name, (weight, desc) in self.criteria.items()
+        ]
+        return DEFAULT_CRITERIA_PROMPT.format(
+            tool_name=self.tool_name,
+            scale_min=self.scale_min,
+            scale_max=self.scale_max,
+            criteria_block="\n".join(lines),
+        )
+
+    def format_user_input(self, rendered: str) -> str:
+        return rendered
+
+    def apply_request_params(self, body: dict[str, Any]) -> None:
+        body["tools"] = [self.tool_schema]
+        body["tool_choice"] = {"type": "function", "function": {"name": self.tool_name}}
+
+    def parse_choice(
+        self, choice: Any
+    ) -> tuple[float, dict[str, float], str, dict[str, float] | None]:
+        message = choice.message
+        payload = extract_tool_call_payload(message, self.tool_name)
+        if not payload:
+            payload = (
+                message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
+            )
+        raw, crit, reason = parse_judge_response(
+            payload or "",
+            scale_min=self.scale_min,
+            scale_max=self.scale_max,
+            criteria=self.criteria or None,
+        )
+        return raw, crit, reason, None
+
+    def replay_cache_hit(self, hit: dict[str, Any]) -> tuple[float, dict[str, float], str]:
+        return float(hit["raw_score"]), dict(hit.get("criteria_scores") or {}), str(hit.get("reason") or "")
+
+
+@dataclass(frozen=True)
+class _LogprobJudgeMode:
+    scale_min: float
+    scale_max: float
+    top_logprobs: int
+    min_logprob_mass: float
+    name: str = "logprob"
+
+    def resolve_max_tokens(self, requested: int) -> int:
+        del requested
+        return 1
+
+    def rubric_fields(self) -> dict[str, Any]:
+        return {"scale_min": None, "scale_max": None, "tool_schema": None}
+
+    def build_default_prompt(self) -> str:
+        return DEFAULT_LOGPROB_SCORE_PROMPT.format(scale_min=self.scale_min, scale_max=self.scale_max)
+
+    def format_user_input(self, rendered: str) -> str:
+        return f"{rendered}\n\nScore:"
+
+    def apply_request_params(self, body: dict[str, Any]) -> None:
+        body["logprobs"] = True
+        body["top_logprobs"] = self.top_logprobs
+
+    def parse_choice(
+        self, choice: Any
+    ) -> tuple[float, dict[str, float], str, dict[str, float] | None]:
+        token_lps = extract_first_token_logprobs(choice)
+        raw, dist, reason = score_from_logprob_map(
+            token_lps,
+            scale_min=self.scale_min,
+            scale_max=self.scale_max,
+            min_prob_mass=self.min_logprob_mass,
+        )
+        return raw, dist, reason, token_lps
+
+    def replay_cache_hit(self, hit: dict[str, Any]) -> tuple[float, dict[str, float], str]:
+        if isinstance(hit.get("top_logprobs"), dict):
+            return score_from_logprob_map(
+                hit["top_logprobs"],
+                scale_min=self.scale_min,
+                scale_max=self.scale_max,
+                min_prob_mass=self.min_logprob_mass,
+            )
+        return float(hit["raw_score"]), dict(hit.get("criteria_scores") or {}), str(hit.get("reason") or "")
+
+
+def build_judge_mode(
+    scoring_mode: str,
+    *,
+    tool_name: str,
+    tool_schema: dict[str, Any],
+    scale_min: float,
+    scale_max: float,
+    criteria: dict[str, tuple[float, str]],
+    top_logprobs: int,
+    min_logprob_mass: float,
+) -> _JudgeMode:
+    """Resolve and validate the internal judge scoring-mode strategy."""
+    resolved = str(scoring_mode).strip().lower()
+    if resolved == "tool":
+        return _ToolJudgeMode(
+            tool_name=tool_name,
+            tool_schema=tool_schema,
+            scale_min=scale_min,
+            scale_max=scale_max,
+            criteria=criteria,
+        )
+    if resolved == "logprob":
+        return _LogprobJudgeMode(
+            scale_min=scale_min,
+            scale_max=scale_max,
+            top_logprobs=top_logprobs,
+            min_logprob_mass=min_logprob_mass,
+        )
+    raise DataError("invalid_judge_config", f"scoring_mode must be 'tool' or 'logprob', got {scoring_mode!r}")
+

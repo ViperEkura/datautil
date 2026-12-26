@@ -70,10 +70,10 @@ def _prefix_cache_id(prefix_blob: str) -> str:
     return "synth-" + hashlib.sha256(prefix_blob.encode("utf-8")).hexdigest()[:16]
 
 
-class ToolFillFiller:
-    """Fills complete thinking + tool-call SFT trajectories via forced submit_sft_sample tool call."""
+class _BaseFiller:
+    """Shared tool-group caching, validation, and sample finalization for built-in fillers."""
 
-    name = "tool_fill"
+    name: str = ""
 
     def __init__(self, config: FillerConfig, *, prompt_model_name: str = "") -> None:
         from datautil.conversation.synth.verifiers import load_verifiers
@@ -84,6 +84,64 @@ class ToolFillFiller:
         self._tool_group_lock = threading.Lock()
         self._cached_tool_group: list[dict[str, Any]] = []
         self._tool_group_uses = 0
+
+    def _resolve_tools(
+        self, task: TaskSpec, tool_pool: Sequence[dict[str, Any]], rng: random.Random
+    ) -> list[dict[str, Any]]:
+        if not self.config.allow_tool_calls:
+            return []
+        if task.tools:
+            return canonical_tools(task.tools)
+        if not tool_pool:
+            return []
+        reuse = max(1, int(self.config.tool_group_reuse))
+        if reuse <= 1:
+            return select_active_tools(task, tool_pool, True, rng)
+        with self._tool_group_lock:
+            if not self._cached_tool_group or self._tool_group_uses >= reuse:
+                self._cached_tool_group = select_active_tools(task, tool_pool, True, rng)
+                self._tool_group_uses = 0
+            self._tool_group_uses += 1
+            return list(self._cached_tool_group)
+
+    def _validate_and_build_sample(
+        self,
+        task: TaskSpec,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        teacher_model: str,
+    ) -> tuple[GeneratedSample | None, list[str]]:
+        errors = validate_generated_sample(
+            messages,
+            tools,
+            require_thinking=self.config.require_thinking,
+            allow_tool_calls=self.config.allow_tool_calls,
+            thinking_format=self.config.thinking_format,
+            forbid_thinking=self.config.forbid_thinking,
+        )
+        if not errors and self._verifiers:
+            errors = _run_verifiers(self._verifiers, task, messages, tools)
+        if errors:
+            return None, errors
+        return (
+            GeneratedSample(
+                sample_id=f"syn_{uuid.uuid4().hex[:12]}",
+                task_id=task.task_id,
+                messages=tuple(messages),
+                tools=tuple(tools),
+                lineage=build_lineage(task, self.name, teacher_model, self.prompt_model_name),
+            ),
+            [],
+        )
+
+
+class ToolFillFiller(_BaseFiller):
+    """Fills complete thinking + tool-call SFT trajectories via forced submit_sft_sample tool call."""
+
+    name = "tool_fill"
+
+    def __init__(self, config: FillerConfig, *, prompt_model_name: str = "") -> None:
+        super().__init__(config, prompt_model_name=prompt_model_name)
         self._static_system_prompt = self._build_static_system_prompt()
 
     def _build_static_system_prompt(self) -> str:
@@ -115,25 +173,6 @@ class ToolFillFiller:
             "You are an SFT trajectory synthesizer. Produce accurate, high-signal trajectories "
             "strictly via the submit_sft_sample tool.\n\nRequirements:\n- " + "\n- ".join(reqs)
         )
-
-    def _resolve_tools(
-        self, task: TaskSpec, tool_pool: Sequence[dict[str, Any]], rng: random.Random
-    ) -> list[dict[str, Any]]:
-        if not self.config.allow_tool_calls:
-            return []
-        if task.tools:
-            return canonical_tools(task.tools)
-        if not tool_pool:
-            return []
-        reuse = max(1, int(self.config.tool_group_reuse))
-        if reuse <= 1:
-            return select_active_tools(task, tool_pool, True, rng)
-        with self._tool_group_lock:
-            if not self._cached_tool_group or self._tool_group_uses >= reuse:
-                self._cached_tool_group = select_active_tools(task, tool_pool, True, rng)
-                self._tool_group_uses = 0
-            self._tool_group_uses += 1
-            return list(self._cached_tool_group)
 
     def fill(
         self,
@@ -187,24 +226,11 @@ class ToolFillFiller:
                 messages = merge_incremental_messages(
                     messages, system_prompt=sys_prompt, user_prompt=task.user_prompt
                 )
-            errors = validate_generated_sample(
-                messages,
-                sample_tools,
-                require_thinking=self.config.require_thinking,
-                allow_tool_calls=self.config.allow_tool_calls,
-                thinking_format=self.config.thinking_format,
-                forbid_thinking=self.config.forbid_thinking,
+            sample, errors = self._validate_and_build_sample(
+                task, messages, sample_tools, teacher_client.config.model
             )
-            if not errors and self._verifiers:
-                errors = _run_verifiers(self._verifiers, task, messages, sample_tools)
-            if not errors:
-                return GeneratedSample(
-                    sample_id=f"syn_{uuid.uuid4().hex[:12]}",
-                    task_id=task.task_id,
-                    messages=tuple(messages),
-                    tools=tuple(sample_tools),
-                    lineage=build_lineage(task, self.name, teacher_client.config.model, self.prompt_model_name),
-                )
+            if sample is not None:
+                return sample
             last_errors = errors
             if attempt < self.config.max_retries:
                 convo.append(
@@ -223,44 +249,18 @@ class ToolFillFiller:
         )
 
 
-class InteractiveToolFiller:
+class InteractiveToolFiller(_BaseFiller):
     """Native multi-turn rollout: teacher emits reasoning + tool_calls; simulator/executor answers tools & follow-ups."""
 
     name = "interactive"
 
     def __init__(self, config: FillerConfig, *, prompt_model_name: str = "") -> None:
-        from datautil.conversation.synth.verifiers import load_verifiers
-
-        self.config = config
-        self.prompt_model_name = prompt_model_name
-        self._verifiers = load_verifiers(config.verifiers)
-        self._tool_group_lock = threading.Lock()
-        self._cached_tool_group: list[dict[str, Any]] = []
-        self._tool_group_uses = 0
+        super().__init__(config, prompt_model_name=prompt_model_name)
         self._executor: Callable[..., Any] | None = (
             resolve_plugin_factory("synth_filler", config.tool_executor, default_script_attr="execute")
             if config.tool_executor
             else None
         )
-
-    def _resolve_tools(
-        self, task: TaskSpec, tool_pool: Sequence[dict[str, Any]], rng: random.Random
-    ) -> list[dict[str, Any]]:
-        if not self.config.allow_tool_calls:
-            return []
-        if task.tools:
-            return canonical_tools(task.tools)
-        if not tool_pool:
-            return []
-        reuse = max(1, int(self.config.tool_group_reuse))
-        if reuse <= 1:
-            return select_active_tools(task, tool_pool, True, rng)
-        with self._tool_group_lock:
-            if not self._cached_tool_group or self._tool_group_uses >= reuse:
-                self._cached_tool_group = select_active_tools(task, tool_pool, True, rng)
-                self._tool_group_uses = 0
-            self._tool_group_uses += 1
-            return list(self._cached_tool_group)
 
     def _run_tool(
         self,
@@ -453,24 +453,11 @@ class InteractiveToolFiller:
                     )
 
             norm_msgs = normalize_messages(messages, thinking_format=self.config.thinking_format)
-            errors = validate_generated_sample(
-                norm_msgs,
-                active_tools,
-                require_thinking=self.config.require_thinking,
-                allow_tool_calls=self.config.allow_tool_calls,
-                thinking_format=self.config.thinking_format,
-                forbid_thinking=self.config.forbid_thinking,
+            sample, errors = self._validate_and_build_sample(
+                task, norm_msgs, active_tools, teacher_client.config.model
             )
-            if not errors and self._verifiers:
-                errors = _run_verifiers(self._verifiers, task, norm_msgs, active_tools)
-            if not errors:
-                return GeneratedSample(
-                    sample_id=f"syn_{uuid.uuid4().hex[:12]}",
-                    task_id=task.task_id,
-                    messages=tuple(norm_msgs),
-                    tools=tuple(active_tools),
-                    lineage=build_lineage(task, self.name, teacher_client.config.model, self.prompt_model_name),
-                )
+            if sample is not None:
+                return sample
             last_errors = errors
         raise DataError(
             "synth_validation_failed",

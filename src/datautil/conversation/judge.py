@@ -29,14 +29,12 @@ from datautil.conversation._judge_helpers import (
     DEFAULT_SINGLE_SCORE_PROMPT,
     DETAILS_PARQUET_SCHEMA,
     JudgeResult,
+    build_judge_mode,
     build_judge_tool_schema,
-    extract_first_token_logprobs,
-    extract_tool_call_payload,
     normalize_score,
     parse_criteria,
     parse_judge_response,
     parse_logprob_score,
-    score_from_logprob_map,
     truncate_text,
     write_judge_details,
 )
@@ -145,9 +143,6 @@ class OpenAIJudgeScorer:
         )
         self.api_key_env = str(api_key_env) if api_key_env else None
 
-        resolved_scoring_mode = str(scoring_mode).strip().lower()
-        if resolved_scoring_mode not in {"tool", "logprob"}:
-            raise DataError("invalid_judge_config", f"scoring_mode must be 'tool' or 'logprob', got {scoring_mode!r}")
         if not isinstance(tool_name, str) or not tool_name.strip():
             raise DataError("invalid_judge_config", "tool_name must be a nonempty string")
         if scale_max <= scale_min:
@@ -161,7 +156,6 @@ class OpenAIJudgeScorer:
         if fallback_score is not None and not (0.0 <= float(fallback_score) <= 1.0):
             raise DataError("invalid_judge_config", "fallback_score must be in [0.0, 1.0]")
 
-        self.scoring_mode = resolved_scoring_mode
         self.tool_name = tool_name.strip()
         self.tool_description = str(tool_description).strip() if tool_description else None
         self.scale_min = float(scale_min)
@@ -177,7 +171,6 @@ class OpenAIJudgeScorer:
         self.include_reason = bool(include_reason)
         self.send_prompt_cache_key = bool(send_prompt_cache_key)
         self.temperature = float(temperature)
-        self.max_tokens = 1 if self.scoring_mode == "logprob" else int(max_tokens)
         self.reasoning_effort = str(reasoning_effort).strip() if reasoning_effort is not None else None
         self.top_logprobs = max(1, min(20, int(top_logprobs)))
         self.min_logprob_mass = float(min_logprob_mass)
@@ -203,6 +196,18 @@ class OpenAIJudgeScorer:
             criteria=self.criteria or None,
             include_reason=self.include_reason,
         )
+        self._mode = build_judge_mode(
+            scoring_mode,
+            tool_name=self.tool_name,
+            tool_schema=self.tool_schema,
+            scale_min=self.scale_min,
+            scale_max=self.scale_max,
+            criteria=self.criteria,
+            top_logprobs=self.top_logprobs,
+            min_logprob_mass=self.min_logprob_mass,
+        )
+        self.scoring_mode = self._mode.name
+        self.max_tokens = self._mode.resolve_max_tokens(max_tokens)
 
         if prompt and prompt_file:
             raise DataError("invalid_judge_config", "Specify either prompt or prompt_file, not both")
@@ -214,7 +219,7 @@ class OpenAIJudgeScorer:
         elif prompt:
             self.system_prompt = str(prompt).strip()
         else:
-            self.system_prompt = self._build_default_prompt()
+            self.system_prompt = self._mode.build_default_prompt()
 
         rubric_payload = json.dumps(
             {
@@ -222,10 +227,8 @@ class OpenAIJudgeScorer:
                 "scoring_mode": self.scoring_mode,
                 "prompt": self.system_prompt,
                 "criteria": self.criteria,
-                "scale_min": None if self.scoring_mode == "logprob" else self.scale_min,
-                "scale_max": None if self.scoring_mode == "logprob" else self.scale_max,
                 "fields": list(self.fields),
-                "tool_schema": self.tool_schema if self.scoring_mode == "tool" else None,
+                **self._mode.rubric_fields(),
             },
             sort_keys=True,
             ensure_ascii=False,
@@ -234,24 +237,6 @@ class OpenAIJudgeScorer:
         self._injected_client = client
         self.last_results: list[JudgeResult] = []
         self.last_stats: dict[str, Any] = {}
-
-    def _build_default_prompt(self) -> str:
-        if self.scoring_mode == "logprob":
-            return DEFAULT_LOGPROB_SCORE_PROMPT.format(scale_min=self.scale_min, scale_max=self.scale_max)
-        if not self.criteria:
-            return DEFAULT_SINGLE_SCORE_PROMPT.format(
-                tool_name=self.tool_name, scale_min=self.scale_min, scale_max=self.scale_max
-            )
-        lines = [
-            f"- {name} (weight {weight:g})" + (f": {desc}" if desc else "")
-            for name, (weight, desc) in self.criteria.items()
-        ]
-        return DEFAULT_CRITERIA_PROMPT.format(
-            tool_name=self.tool_name,
-            scale_min=self.scale_min,
-            scale_max=self.scale_max,
-            criteria_block="\n".join(lines),
-        )
 
     def _render_input(self, record: DatasetRecord, meta: dict[str, Any] | None) -> str:
         body = project_record_text(record, fields=self.fields) or ""
@@ -264,7 +249,7 @@ class OpenAIJudgeScorer:
                     header_parts.append(f"{key}={val}")
         prefix = f"[metadata: {', '.join(header_parts)}]\n" if header_parts else ""
         rendered = truncate_text(prefix + body, self.max_input_chars)
-        return f"{rendered}\n\nScore:" if self.scoring_mode == "logprob" else rendered
+        return self._mode.format_user_input(rendered)
 
     def _cache_key(self, rendered: str) -> str:
         return hashlib.sha256(f"{self.rubric_hash}\n{rendered}".encode("utf-8")).hexdigest()
@@ -281,12 +266,7 @@ class OpenAIJudgeScorer:
                 {"role": "user", "content": rendered},
             ],
         }
-        if self.scoring_mode == "logprob":
-            body["logprobs"] = True
-            body["top_logprobs"] = self.top_logprobs
-        else:
-            body["tools"] = [self.tool_schema]
-            body["tool_choice"] = {"type": "function", "function": {"name": self.tool_name}}
+        self._mode.apply_request_params(body)
         if self.reasoning_effort is not None:
             body["reasoning_effort"] = self.reasoning_effort
         if self.send_prompt_cache_key:
@@ -300,27 +280,7 @@ class OpenAIJudgeScorer:
             response = client.chat.completions.create(**body)
             if usage_counter is not None:
                 usage_counter.record_usage(getattr(response, "usage", None))
-            choice = response.choices[0]
-            if self.scoring_mode == "logprob":
-                token_lps = extract_first_token_logprobs(choice)
-                raw, dist, reason = score_from_logprob_map(
-                    token_lps,
-                    scale_min=self.scale_min,
-                    scale_max=self.scale_max,
-                    min_prob_mass=self.min_logprob_mass,
-                )
-                return raw, dist, reason, token_lps
-            message = choice.message
-            payload = extract_tool_call_payload(message, self.tool_name)
-            if not payload:
-                payload = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
-            raw, crit, reason = parse_judge_response(
-                payload or "",
-                scale_min=self.scale_min,
-                scale_max=self.scale_max,
-                criteria=self.criteria or None,
-            )
-            return raw, crit, reason, None
+            return self._mode.parse_choice(response.choices[0])
 
         return call_with_retry(
             _invoke,
@@ -342,17 +302,7 @@ class OpenAIJudgeScorer:
     def _result_from_cache_hit(
         self, rec: DatasetRecord, meta: dict[str, Any], hit: dict[str, Any]
     ) -> JudgeResult:
-        if self.scoring_mode == "logprob" and isinstance(hit.get("top_logprobs"), dict):
-            raw_score, crit_scores, reason = score_from_logprob_map(
-                hit["top_logprobs"],
-                scale_min=self.scale_min,
-                scale_max=self.scale_max,
-                min_prob_mass=self.min_logprob_mass,
-            )
-        else:
-            raw_score = float(hit["raw_score"])
-            crit_scores = dict(hit.get("criteria_scores") or {})
-            reason = str(hit.get("reason") or "")
+        raw_score, crit_scores, reason = self._mode.replay_cache_hit(hit)
         final_score = self._finalize_score(normalize_score(raw_score, self.scale_min, self.scale_max), meta)
         return JudgeResult(
             record_id=rec.record_id,
@@ -401,8 +351,8 @@ class OpenAIJudgeScorer:
                 unique_reps.append((idx, rec, meta, rendered, ckey))
             peers_by_key[ckey].append((idx, rec, meta))
 
-        # Sort unique items by shared input prefix to improve server-side KV prefix cache locality
-        unique_reps.sort(key=lambda item: item[3][:256])
+        # Sort unique items by shared input prefix (up to 2048 chars) to improve KV prefix cache locality
+        unique_reps.sort(key=lambda item: (item[3][:2048], len(item[3])))
 
         owned_client = self._injected_client is None
         client = (
