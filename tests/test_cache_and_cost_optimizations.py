@@ -567,6 +567,122 @@ class TestCacheAndCostOptimizations(unittest.TestCase):
         self.assertEqual(len(p2.calls), 0)
         self.assertEqual(len(t_cli2.calls), 2)
 
+    def test_judge_long_prefix_clustering_and_mode_strategy(self) -> None:
+        shared_head = "System rubric boilerplate " * 15  # > 350 chars (beyond old 256-char cut)
+        prefix_a = shared_head + "TOPIC_ALPHA "
+        prefix_b = shared_head + "TOPIC_BETA "
+        recs = [
+            _rec("j1", prefix_b + "Q1", "A1"),
+            _rec("j2", prefix_a + "Q2", "A2"),
+            _rec("j3", prefix_b + "Q3", "A3"),
+            _rec("j4", prefix_a + "Q4", "A4"),
+        ]
+        seen_prompts: list[str] = []
+
+        def _handler(kwargs, _idx):
+            seen_prompts.append(kwargs["messages"][1]["content"])
+            return _tool_resp("submit_judge_score", {"score": 4, "reason": "ok"})
+
+        fake_tool = _FakeClient(_handler)
+        tool_scorer = OpenAIJudgeScorer(
+            model="j-m", scoring_mode="tool", workers=1, progress=False, client=fake_tool
+        )
+        scores = tool_scorer.score_batch(recs)
+        self.assertEqual(len(scores), 4)
+        tags = ["A" if "TOPIC_ALPHA" in p else "B" for p in seen_prompts]
+        # Must cluster all TOPIC_ALPHA together and all TOPIC_BETA together!
+        self.assertEqual(tags, ["A", "A", "B", "B"])
+
+        # Verify logprob strategy configures max_tokens=1, appends Score:, and differs in rubric_hash
+        fake_lp = _FakeClient(
+            lambda _kw, _i: SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        logprobs=SimpleNamespace(
+                            content=[SimpleNamespace(top_logprobs=[SimpleNamespace(token="5", logprob=-0.05)])]
+                        )
+                    )
+                ],
+                usage={"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+            )
+        )
+        lp_scorer = OpenAIJudgeScorer(
+            model="j-m", scoring_mode="logprob", workers=1, progress=False, client=fake_lp
+        )
+        self.assertEqual(lp_scorer.max_tokens, 1)
+        self.assertNotEqual(tool_scorer.rubric_hash, lp_scorer.rubric_hash)
+        lp_scores = lp_scorer.score_batch([recs[0]])
+        self.assertEqual(lp_scores, [1.0])
+        self.assertTrue(fake_lp.calls[0]["messages"][1]["content"].endswith("\n\nScore:"))
+
+    def test_logp_conditional_clusters_shared_q_prefixes(self) -> None:
+        def comp_handler(kwargs, _idx):
+            prompts = kwargs["prompt"] if isinstance(kwargs["prompt"], list) else [kwargs["prompt"]]
+            choices = []
+            for idx, p in enumerate(prompts):
+                toks = p.split() or ["x"]
+                offs, pos = [], 0
+                for t in toks:
+                    offs.append(pos)
+                    pos += len(t) + 1
+                choices.append(
+                    SimpleNamespace(
+                        index=idx,
+                        logprobs=SimpleNamespace(
+                            token_logprobs=[None] + [-0.5] * (len(toks) - 1),
+                            text_offset=offs,
+                        ),
+                    )
+                )
+            return SimpleNamespace(choices=choices, usage={"prompt_tokens": 10, "total_tokens": 10})
+
+        fake = _FakeClient(comp_handler)
+        scorer = OpenAILogpScorer(
+            model="ppl-m", mode="conditional", batch_size=2, workers=1, progress=False, client=fake
+        )
+        # Interleaved Q prefixes with wildly different answer lengths
+        recs = [
+            _rec("r1", "Shared Prompt Alpha", "tiny"),
+            _rec("r2", "Shared Prompt Beta", "mid answer text"),
+            _rec("r3", "Shared Prompt Alpha", "very long answer text " * 10),
+            _rec("r4", "Shared Prompt Beta", "short"),
+        ]
+        scores = scorer.score_batch(recs)
+        self.assertEqual(len(scores), 4)
+        self.assertEqual(len(fake.calls), 2)
+        b0 = fake.calls[0]["prompt"]
+        b1 = fake.calls[1]["prompt"]
+        self.assertTrue(all("Shared Prompt Alpha" in p for p in b0))
+        self.assertTrue(all("Shared Prompt Beta" in p for p in b1))
+        # Within the same prefix batch, shorter answer precedes longer answer
+        self.assertLess(len(b0[0]), len(b0[1]))
+        self.assertLess(len(b1[0]), len(b1[1]))
+
+    def test_synth_task_prefix_key_and_base_filler_tool_group_reuse(self) -> None:
+        from datautil.conversation.synth.runner import _task_prefix_key
+
+        long_prefix = "Doc section " * 60  # > 512 chars
+        t_doc1 = TaskSpec(task_id="d1", strategy="doc_to_qa", user_prompt="Q1", metadata={"source_text": long_prefix + "END_1"})
+        t_doc2 = TaskSpec(task_id="d2", strategy="doc_to_qa", user_prompt="Q2", metadata={"source_text": long_prefix + "END_2"})
+        self.assertNotEqual(_task_prefix_key(t_doc1)[2], _task_prefix_key(t_doc2)[2])
+
+        t_u1 = TaskSpec(task_id="u1", strategy="seed_passthrough", user_prompt="Common instruction prefix: task A")
+        t_u2 = TaskSpec(task_id="u2", strategy="seed_passthrough", user_prompt="Common instruction prefix: task B")
+        self.assertTrue(_task_prefix_key(t_u1)[3].startswith("Common instruction prefix:"))
+        self.assertTrue(_task_prefix_key(t_u2)[3].startswith("Common instruction prefix:"))
+
+        tool_pool = [
+            {"type": "function", "function": {"name": f"tool_{i}", "description": f"D{i}", "parameters": {"type": "object", "properties": {}}}}
+            for i in range(6)
+        ]
+        cfg = FillerConfig(allow_tool_calls=True, tool_group_reuse=2)
+        for filler in (ToolFillFiller(cfg), InteractiveToolFiller(cfg)):
+            rng = random.Random(7)
+            g1 = filler._resolve_tools(t_u1, tool_pool, rng)
+            g2 = filler._resolve_tools(t_u2, tool_pool, rng)
+            self.assertEqual(g1, g2)
+            self.assertGreater(len(g1), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

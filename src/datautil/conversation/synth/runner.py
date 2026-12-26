@@ -31,12 +31,15 @@ def _prompt_dedup_key(task: TaskSpec) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
-def _task_prefix_key(task: TaskSpec) -> tuple[str, str, str]:
-    """Group tasks by shared KV prefix components: (system_prompt, canonical_tools, source_text)."""
+def _task_prefix_key(task: TaskSpec) -> tuple[str, str, str, str]:
+    """Group tasks by shared KV prefix components: (system_prompt, canonical_tools, source_sig, user_prefix)."""
+    src = str(task.metadata.get("source_text") or "")
+    src_sig = hashlib.sha256(src.encode("utf-8")).hexdigest()[:16] if src else ""
     return (
         task.system_prompt or "",
         canonical_tools_json(task.tools),
-        str(task.metadata.get("source_text") or "")[:512],
+        src_sig,
+        task.user_prompt[:256],
     )
 
 

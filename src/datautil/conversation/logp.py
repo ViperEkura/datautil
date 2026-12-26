@@ -442,11 +442,11 @@ class OpenAILogpScorer:
                     injected_client=self._injected_client,
                     openai_cls=OpenAI,
                 )
-                # Split short (batchable) vs sliding-window items and length-bucket short items
+                # Cluster shared prefixes (conditional/ifd Q prompts) then length-bucket within each prefix group
                 win = self.config.window_chars
                 short_reps = [it for it in unique_reps if win is None or len(it.primary) <= win]
                 long_reps = [it for it in unique_reps if win is not None and len(it.primary) > win]
-                short_reps.sort(key=lambda it: len(it.primary))
+                short_reps.sort(key=lambda it: (it.prefix[:2048], len(it.primary)))
                 chunks = [
                     short_reps[i : i + self.config.batch_size]
                     for i in range(0, len(short_reps), self.config.batch_size)
