@@ -18,6 +18,7 @@ code-lint = ["ruff>=0.6", "tree-sitter>=0.23", "tree-sitter-language-pack>=0.9",
 datautil = "datautil.cli:main"
 
 [project.entry-points."datautil.scorer"]
+cascade = "datautil.conversation.cascade_scorer:CascadeScorer"
 openai-judge = "datautil.conversation.judge:OpenAIJudgeScorer"
 llm-judge = "datautil.conversation.judge:OpenAIJudgeScorer"
 openai-logp = "datautil.conversation.logp:OpenAILogpScorer"

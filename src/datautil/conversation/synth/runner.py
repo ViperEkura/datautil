@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -14,6 +15,7 @@ from datautil.common.errors import DataError
 from datautil.common.plugins import load_plugin
 from datautil.common.progress import ProgressBar
 from datautil.common.storage import output_writer
+from datautil.conversation.synth._filler_schema import canonical_tools_json
 from datautil.conversation.synth.checkpoint import SynthCheckpoint
 from datautil.conversation.synth.client import BudgetExhaustedError, BudgetTracker, OpenAIToolClient
 from datautil.conversation.synth.config import StrategySpec, SynthConfig, load_synth_recipe
@@ -21,6 +23,21 @@ from datautil.conversation.synth.fillers import GeneratedSample, TrajectoryFille
 from datautil.conversation.synth.seeds import SeedPool, load_seed_pool
 from datautil.conversation.synth.strategies import TaskSpec, TaskStrategy, register_builtin_strategies
 from datautil.conversation.synth.verifiers import register_builtin_verifiers
+from datautil.conversation.text import normalize_text
+
+
+def _prompt_dedup_key(task: TaskSpec) -> str:
+    norm = normalize_text(task.user_prompt)
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def _task_prefix_key(task: TaskSpec) -> tuple[str, str, str]:
+    """Group tasks by shared KV prefix components: (system_prompt, canonical_tools, source_text)."""
+    return (
+        task.system_prompt or "",
+        canonical_tools_json(task.tools),
+        str(task.metadata.get("source_text") or "")[:512],
+    )
 
 
 def _load_strategy(spec: StrategySpec) -> TaskStrategy:
@@ -116,18 +133,20 @@ def _classify_failure_reason(exc: DataError) -> str:
 
 def _render_report(manifest: dict[str, Any]) -> str:
     usage = manifest["usage"]
+    hit_rate = float(usage.get("prompt_cache_hit_rate", 0.0))
     lines = [
         f"# SFT Synthesis Report — {manifest['run_name']}",
         "",
         f"- **Stop reason**: `{manifest['stop_reason']}`",
         f"- **Target samples**: `{manifest['target_samples']}`",
         f"- **Generated samples**: `{manifest['samples_generated']}` (resumed: `{manifest['samples_resumed']}`)",
-        f"- **Tasks proposed**: `{manifest['tasks_proposed']}` (resumed: `{manifest['tasks_resumed']}`)",
+        f"- **Tasks proposed**: `{manifest['tasks_proposed']}` (resumed: `{manifest['tasks_resumed']}`, deduped: `{manifest.get('tasks_deduped', 0)}`)",
         f"- **Proposal errors**: `{manifest['proposal_errors']}` | **Fill failures**: `{manifest['fill_failures']}`",
         f"- **Thinking samples**: `{manifest['thinking_samples']}` | **Tool-call samples**: `{manifest['tool_call_samples']}`",
         (
             f"- **Requests**: `{usage['requests']}` | **Prompt tokens**: `{usage['prompt_tokens']}` "
-            f"(cached: `{usage.get('cached_prompt_tokens', 0)}`) | **Completion tokens**: `{usage['completion_tokens']}` "
+            f"(cached: `{usage.get('cached_prompt_tokens', 0)}`, {hit_rate:.1%}) | "
+            f"**Completion tokens**: `{usage['completion_tokens']}` "
             f"(reasoning: `{usage.get('reasoning_tokens', 0)}`) | **Total tokens**: `{usage['total_tokens']}`"
         ),
         f"- **Elapsed**: `{manifest['elapsed_sec']}s`",
@@ -181,7 +200,11 @@ class SynthRunner:
         filler = _load_filler(cfg)
 
         cache_dir = cfg.output_dir / ".cache"
-        checkpoint = SynthCheckpoint(cache_dir, cfg.fingerprint)
+        checkpoint = SynthCheckpoint(
+            cache_dir,
+            cfg.fingerprint,
+            tasks_fingerprint=cfg.tasks_fingerprint or cfg.fingerprint,
+        )
         if not cfg.resume:
             checkpoint.clear()
 
@@ -190,6 +213,7 @@ class SynthRunner:
         failed_task_ids = checkpoint.load_failed_task_ids() if cfg.resume else set()
         completed_task_ids = {s.task_id for s in existing_samples} | failed_task_ids
         pending_tasks = [t for t in existing_tasks if t.task_id not in completed_task_ids]
+        seen_prompt_keys: set[str] = {_prompt_dedup_key(t) for t in existing_tasks}
         consumed_seeds = {sid for t in existing_tasks for sid in t.seed_ids}
         for strat in strategies:
             marker = getattr(strat, "mark_consumed_seeds", None)
@@ -200,6 +224,7 @@ class SynthRunner:
         tasks_resumed = len(existing_tasks)
         samples_resumed = len(existing_samples)
         tasks_proposed_new = 0
+        tasks_deduped = 0
         proposal_errors = 0
         fill_failures = 0
         failure_reasons: Counter[str] = Counter()
@@ -208,6 +233,21 @@ class SynthRunner:
         rng = random.Random(cfg.seed)
         budget = BudgetTracker(cfg.budget)
         target = cfg.budget.target_samples
+
+        def _accept_proposed(proposed: list[TaskSpec]) -> int:
+            nonlocal tasks_proposed_new, tasks_deduped
+            added = 0
+            for task in proposed:
+                pkey = _prompt_dedup_key(task)
+                if pkey in seen_prompt_keys:
+                    tasks_deduped += 1
+                    continue
+                seen_prompt_keys.add(pkey)
+                checkpoint.append_task(task)
+                pending_tasks.append(task)
+                tasks_proposed_new += 1
+                added += 1
+            return added
 
         if len(samples) < target:
             p_client = OpenAIToolClient(cfg.prompt_model, budget=budget, injected_client=self._injected_prompt)
@@ -240,20 +280,18 @@ class SynthRunner:
                             child_rng = random.Random(rng.randrange(1 << 30))
                             try:
                                 proposed = strat.propose(pool, p_client, child_rng, deficit)
-                                if proposed:
+                                added = _accept_proposed(proposed)
+                                if added > 0:
                                     consecutive_errors = 0
                                     empty_proposal_rounds = 0
-                                    for task in proposed:
-                                        checkpoint.append_task(task)
-                                        pending_tasks.append(task)
-                                        tasks_proposed_new += 1
                                 else:
                                     empty_proposal_rounds += 1
                                     if all_local:
                                         stop_reason = "seeds_exhausted"
                                         break
-                                    proposal_errors += 1
-                                    consecutive_errors += 1
+                                    if not proposed:
+                                        proposal_errors += 1
+                                        consecutive_errors += 1
                             except BudgetExhaustedError:
                                 stop_reason = "budget_exhausted"
                                 break
@@ -266,17 +304,19 @@ class SynthRunner:
                                 (rng.choices(strategies, weights=weights, k=1)[0], random.Random(rng.randrange(1 << 30)))
                                 for _ in range(n_workers)
                             ]
+                            # Group same-strategy calls consecutively for prompt_model KV cache locality
+                            jobs.sort(key=lambda pair: str(getattr(pair[0], "name", "")))
                             hit_budget = False
+                            batch_added = 0
                             with ThreadPoolExecutor(max_workers=n_workers) as ex:
                                 futs = [ex.submit(st.propose, pool, p_client, crng, per_call) for st, crng in jobs]
                                 for fut in as_completed(futs):
                                     try:
                                         proposed = fut.result()
-                                        consecutive_errors = 0
-                                        for task in proposed:
-                                            checkpoint.append_task(task)
-                                            pending_tasks.append(task)
-                                            tasks_proposed_new += 1
+                                        added = _accept_proposed(proposed)
+                                        batch_added += added
+                                        if added > 0:
+                                            consecutive_errors = 0
                                     except BudgetExhaustedError:
                                         hit_budget = True
                                         stop_reason = "budget_exhausted"
@@ -285,6 +325,10 @@ class SynthRunner:
                                     except DataError:
                                         proposal_errors += 1
                                         consecutive_errors += 1
+                            if batch_added == 0 and not hit_budget:
+                                empty_proposal_rounds += 1
+                            else:
+                                empty_proposal_rounds = 0
                             if hit_budget:
                                 break
                         if consecutive_errors >= max_consecutive_errors:
@@ -297,7 +341,8 @@ class SynthRunner:
                     if not pending_tasks or stop_reason in {"max_consecutive_errors", "budget_exhausted"}:
                         break
 
-                    # Stage 2: Fill a wave of up to `remaining` pending tasks with bounded in-flight backpressure
+                    # Stage 2: Cluster pending tasks by shared KV prefix so same-doc / same-tools tasks run consecutively
+                    pending_tasks.sort(key=_task_prefix_key)
                     wave_size = min(len(pending_tasks), target - len(samples))
                     wave = pending_tasks[:wave_size]
                     pending_tasks = pending_tasks[wave_size:]
@@ -409,6 +454,7 @@ class SynthRunner:
             "mode": "sft-synth",
             "run_name": cfg.run_name,
             "fingerprint": cfg.fingerprint,
+            "tasks_fingerprint": cfg.tasks_fingerprint or cfg.fingerprint,
             "stop_reason": stop_reason,
             "target_samples": target,
             "seeds_loaded": len(pool.items),
@@ -416,6 +462,7 @@ class SynthRunner:
             "tools_loaded": len(pool.tool_pool),
             "tasks_resumed": tasks_resumed,
             "tasks_proposed": tasks_resumed + tasks_proposed_new,
+            "tasks_deduped": tasks_deduped,
             "samples_resumed": samples_resumed,
             "samples_generated": len(final_samples),
             "thinking_samples": thinking_count,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
@@ -11,7 +12,7 @@ from typing import Any, Sequence
 from openai import OpenAI
 
 from datautil.common.errors import DataError
-from datautil.common.jsonl_store import KeyedJsonlCache
+from datautil.common.jsonl_store import KeyedJsonlCache, resolve_shared_cache_dir
 from datautil.common.llm_client import (
     RateLimiter,
     RetryPolicy,
@@ -29,11 +30,13 @@ from datautil.conversation._judge_helpers import (
     DETAILS_PARQUET_SCHEMA,
     JudgeResult,
     build_judge_tool_schema,
+    extract_first_token_logprobs,
     extract_tool_call_payload,
     normalize_score,
     parse_criteria,
     parse_judge_response,
     parse_logprob_score,
+    score_from_logprob_map,
     truncate_text,
     write_judge_details,
 )
@@ -56,7 +59,9 @@ __all__ = [
 
 
 def _valid_judge_cache_entry(item: dict[str, Any]) -> bool:
-    return isinstance(item.get("raw_score"), (int, float)) and not item.get("error")
+    if item.get("error"):
+        return False
+    return isinstance(item.get("raw_score"), (int, float)) or isinstance(item.get("top_logprobs"), dict)
 
 
 class OpenAIJudgeScorer:
@@ -85,7 +90,7 @@ class OpenAIJudgeScorer:
                 p = Path(val.strip())
                 out[path_key] = str(p if p.is_absolute() else (base_dir / p).resolve())
         if "cache_path" not in out and resume:
-            out["cache_path"] = str(cache_dir / "judge_cache.jsonl")
+            out["cache_path"] = str(resolve_shared_cache_dir(cache_dir) / "judge_cache.jsonl")
         out.setdefault("progress", progress)
         return out
 
@@ -106,6 +111,9 @@ class OpenAIJudgeScorer:
         scope: str | None = None,
         max_input_chars: int = 12000,
         include_metadata: bool = True,
+        include_source: bool = False,
+        include_reason: bool = True,
+        send_prompt_cache_key: bool = False,
         temperature: float = 0.0,
         max_tokens: int = 256,
         reasoning_effort: str | None = None,
@@ -165,6 +173,9 @@ class OpenAIJudgeScorer:
         )
         self.max_input_chars = int(max_input_chars)
         self.include_metadata = bool(include_metadata)
+        self.include_source = bool(include_source)
+        self.include_reason = bool(include_reason)
+        self.send_prompt_cache_key = bool(send_prompt_cache_key)
         self.temperature = float(temperature)
         self.max_tokens = 1 if self.scoring_mode == "logprob" else int(max_tokens)
         self.reasoning_effort = str(reasoning_effort).strip() if reasoning_effort is not None else None
@@ -190,6 +201,7 @@ class OpenAIJudgeScorer:
             scale_min=self.scale_min,
             scale_max=self.scale_max,
             criteria=self.criteria or None,
+            include_reason=self.include_reason,
         )
 
         if prompt and prompt_file:
@@ -210,8 +222,8 @@ class OpenAIJudgeScorer:
                 "scoring_mode": self.scoring_mode,
                 "prompt": self.system_prompt,
                 "criteria": self.criteria,
-                "scale_min": self.scale_min,
-                "scale_max": self.scale_max,
+                "scale_min": None if self.scoring_mode == "logprob" else self.scale_min,
+                "scale_max": None if self.scoring_mode == "logprob" else self.scale_max,
                 "fields": list(self.fields),
                 "tool_schema": self.tool_schema if self.scoring_mode == "tool" else None,
             },
@@ -245,7 +257,8 @@ class OpenAIJudgeScorer:
         body = project_record_text(record, fields=self.fields) or ""
         header_parts: list[str] = []
         if self.include_metadata and meta:
-            for key in ("domain", "lang", "source"):
+            keys = ("domain", "lang", "source") if self.include_source else ("domain", "lang")
+            for key in keys:
                 val = meta.get(key)
                 if val:
                     header_parts.append(f"{key}={val}")
@@ -258,7 +271,7 @@ class OpenAIJudgeScorer:
 
     def _call_judge(
         self, client: Any, rendered: str, location: str, usage_counter: UsageCounter | None = None
-    ) -> tuple[float, dict[str, float], str]:
+    ) -> tuple[float, dict[str, float], str, dict[str, float] | None]:
         body: dict[str, Any] = {
             "model": self.model,
             "temperature": self.temperature,
@@ -276,10 +289,12 @@ class OpenAIJudgeScorer:
             body["tool_choice"] = {"type": "function", "function": {"name": self.tool_name}}
         if self.reasoning_effort is not None:
             body["reasoning_effort"] = self.reasoning_effort
+        if self.send_prompt_cache_key:
+            body["prompt_cache_key"] = f"judge-{self.rubric_hash}"
         if self.extra_body:
             body["extra_body"] = self.extra_body
 
-        def _invoke() -> tuple[float, dict[str, float], str]:
+        def _invoke() -> tuple[float, dict[str, float], str, dict[str, float] | None]:
             if usage_counter is not None:
                 usage_counter.increment_requests()
             response = client.chat.completions.create(**body)
@@ -287,22 +302,25 @@ class OpenAIJudgeScorer:
                 usage_counter.record_usage(getattr(response, "usage", None))
             choice = response.choices[0]
             if self.scoring_mode == "logprob":
-                return parse_logprob_score(
-                    choice,
+                token_lps = extract_first_token_logprobs(choice)
+                raw, dist, reason = score_from_logprob_map(
+                    token_lps,
                     scale_min=self.scale_min,
                     scale_max=self.scale_max,
                     min_prob_mass=self.min_logprob_mass,
                 )
+                return raw, dist, reason, token_lps
             message = choice.message
             payload = extract_tool_call_payload(message, self.tool_name)
             if not payload:
                 payload = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
-            return parse_judge_response(
+            raw, crit, reason = parse_judge_response(
                 payload or "",
                 scale_min=self.scale_min,
                 scale_max=self.scale_max,
                 criteria=self.criteria or None,
             )
+            return raw, crit, reason, None
 
         return call_with_retry(
             _invoke,
@@ -321,12 +339,37 @@ class OpenAIJudgeScorer:
         blended = (1.0 - self.blend_heuristic_weight) * judge_norm + self.blend_heuristic_weight * heur
         return round(max(0.0, min(1.0, blended)), 4)
 
+    def _result_from_cache_hit(
+        self, rec: DatasetRecord, meta: dict[str, Any], hit: dict[str, Any]
+    ) -> JudgeResult:
+        if self.scoring_mode == "logprob" and isinstance(hit.get("top_logprobs"), dict):
+            raw_score, crit_scores, reason = score_from_logprob_map(
+                hit["top_logprobs"],
+                scale_min=self.scale_min,
+                scale_max=self.scale_max,
+                min_prob_mass=self.min_logprob_mass,
+            )
+        else:
+            raw_score = float(hit["raw_score"])
+            crit_scores = dict(hit.get("criteria_scores") or {})
+            reason = str(hit.get("reason") or "")
+        final_score = self._finalize_score(normalize_score(raw_score, self.scale_min, self.scale_max), meta)
+        return JudgeResult(
+            record_id=rec.record_id,
+            quality_score=final_score,
+            raw_score=round(raw_score, 4),
+            criteria_scores=crit_scores,
+            reason=reason,
+            model=self.model,
+            cached=True,
+        )
+
     def score_batch(
         self,
         records: Sequence[DatasetRecord],
         metadata: Sequence[dict[str, Any]] | None = None,
     ) -> list[float]:
-        """Score a batch of conversations and return normalized [0.0, 1.0] quality scores."""
+        """Score a batch of conversations with in-batch dedup, prefix sorting, and disk caching."""
         total = len(records)
         if total == 0:
             self.last_results = []
@@ -339,7 +382,8 @@ class OpenAIJudgeScorer:
         disk_cache = KeyedJsonlCache(self.cache_path, validator=_valid_judge_cache_entry)
         cache = disk_cache.load()
         results: list[JudgeResult | None] = [None] * total
-        pending: list[tuple[int, DatasetRecord, dict[str, Any], str, str]] = []
+        peers_by_key: dict[str, list[tuple[int, DatasetRecord, dict[str, Any]]]] = defaultdict(list)
+        unique_reps: list[tuple[int, DatasetRecord, dict[str, Any], str, str]] = []
         cached_hits = 0
 
         for idx, (rec, meta) in enumerate(zip(records, meta_list)):
@@ -347,20 +391,18 @@ class OpenAIJudgeScorer:
             ckey = self._cache_key(rendered)
             hit = cache.get(ckey)
             if hit is not None:
-                raw_score = float(hit["raw_score"])
-                final_score = self._finalize_score(normalize_score(raw_score, self.scale_min, self.scale_max), meta)
-                results[idx] = JudgeResult(
-                    record_id=rec.record_id,
-                    quality_score=final_score,
-                    raw_score=raw_score,
-                    criteria_scores=dict(hit.get("criteria_scores") or {}),
-                    reason=str(hit.get("reason") or ""),
-                    model=self.model,
-                    cached=True,
-                )
-                cached_hits += 1
-            else:
-                pending.append((idx, rec, meta, rendered, ckey))
+                try:
+                    results[idx] = self._result_from_cache_hit(rec, meta, hit)
+                    cached_hits += 1
+                    continue
+                except DataError:
+                    pass
+            if ckey not in peers_by_key:
+                unique_reps.append((idx, rec, meta, rendered, ckey))
+            peers_by_key[ckey].append((idx, rec, meta))
+
+        # Sort unique items by shared input prefix to improve server-side KV prefix cache locality
+        unique_reps.sort(key=lambda item: item[3][:256])
 
         owned_client = self._injected_client is None
         client = (
@@ -373,73 +415,94 @@ class OpenAIJudgeScorer:
         scored_fresh = 0
 
         try:
-            if pending:
+            if unique_reps:
                 disk_cache.open_append()
 
-            def _score_one(
+            def _score_rep(
                 item: tuple[int, DatasetRecord, dict[str, Any], str, str],
-            ) -> tuple[int, JudgeResult]:
+            ) -> list[tuple[int, JudgeResult]]:
                 idx, rec, meta, rendered, ckey = item
+                peers = peers_by_key[ckey]
                 try:
-                    raw_score, crit_scores, reason = self._call_judge(client, rendered, rec.source_location, usage_counter)
-                    final_score = self._finalize_score(normalize_score(raw_score, self.scale_min, self.scale_max), meta)
-                    res = JudgeResult(
-                        record_id=rec.record_id,
-                        quality_score=final_score,
-                        raw_score=round(raw_score, 4),
-                        criteria_scores=crit_scores,
-                        reason=reason,
-                        model=self.model,
-                        cached=False,
+                    raw_score, crit_scores, reason, token_lps = self._call_judge(
+                        client, rendered, rec.source_location, usage_counter
                     )
-                    disk_cache.put(
-                        {
-                            "cache_key": ckey,
-                            "record_id": rec.record_id,
-                            "raw_score": res.raw_score,
-                            "criteria_scores": crit_scores,
-                            "reason": reason,
-                            "model": self.model,
-                        }
-                    )
-                    return idx, res
+                    norm = normalize_score(raw_score, self.scale_min, self.scale_max)
+                    cache_entry: dict[str, Any] = {
+                        "cache_key": ckey,
+                        "record_id": rec.record_id,
+                        "raw_score": round(raw_score, 4),
+                        "criteria_scores": crit_scores,
+                        "reason": reason,
+                        "model": self.model,
+                    }
+                    if token_lps is not None:
+                        cache_entry["top_logprobs"] = token_lps
+                    disk_cache.put(cache_entry)
+
+                    out_pairs: list[tuple[int, JudgeResult]] = []
+                    for pos, (p_idx, p_rec, p_meta) in enumerate(peers):
+                        out_pairs.append(
+                            (
+                                p_idx,
+                                JudgeResult(
+                                    record_id=p_rec.record_id,
+                                    quality_score=self._finalize_score(norm, p_meta),
+                                    raw_score=round(raw_score, 4),
+                                    criteria_scores=dict(crit_scores),
+                                    reason=reason,
+                                    model=self.model,
+                                    cached=pos > 0,
+                                ),
+                            )
+                        )
+                    return out_pairs
                 except DataError as exc:
                     if self.on_error == "raise":
                         raise
-                    fb = self.fallback_score if self.fallback_score is not None else float(meta.get("quality_score", 0.5))
-                    return idx, JudgeResult(
-                        record_id=rec.record_id,
-                        quality_score=round(max(0.0, min(1.0, fb)), 4),
-                        raw_score=None,
-                        criteria_scores={},
-                        reason="",
-                        model=self.model,
-                        cached=False,
-                        error=f"{exc.code}: {exc}",
-                    )
+                    err_pairs: list[tuple[int, JudgeResult]] = []
+                    for p_idx, p_rec, p_meta in peers:
+                        fb = self.fallback_score if self.fallback_score is not None else float(p_meta.get("quality_score", 0.5))
+                        err_pairs.append(
+                            (
+                                p_idx,
+                                JudgeResult(
+                                    record_id=p_rec.record_id,
+                                    quality_score=round(max(0.0, min(1.0, fb)), 4),
+                                    raw_score=None,
+                                    criteria_scores={},
+                                    reason="",
+                                    model=self.model,
+                                    cached=False,
+                                    error=f"{exc.code}: {exc}",
+                                ),
+                            )
+                        )
+                    return err_pairs
 
-            def _record(idx: int, res: JudgeResult, pbar: ProgressBar) -> None:
-                nonlocal errors, scored_fresh
-                results[idx] = res
-                if res.error:
-                    errors += 1
-                else:
-                    scored_fresh += 1
-                pbar.update(1, note=f"cached={cached_hits:,} err={errors:,}")
+            def _record_many(pairs: list[tuple[int, JudgeResult]], pbar: ProgressBar) -> None:
+                nonlocal errors, scored_fresh, cached_hits
+                for idx, res in pairs:
+                    results[idx] = res
+                    if res.error:
+                        errors += 1
+                    elif res.cached:
+                        cached_hits += 1
+                    else:
+                        scored_fresh += 1
+                pbar.update(len(pairs), note=f"cached={cached_hits:,} err={errors:,}")
 
             with ProgressBar("score (openai-judge)", total=total, enabled=self.progress) as pbar:
                 if cached_hits:
                     pbar.update(cached_hits, note=f"cached={cached_hits:,}")
-                if self.workers == 1 or len(pending) <= 1:
-                    for item in pending:
-                        idx, res = _score_one(item)
-                        _record(idx, res, pbar)
+                if self.workers == 1 or len(unique_reps) <= 1:
+                    for item in unique_reps:
+                        _record_many(_score_rep(item), pbar)
                 else:
                     with ThreadPoolExecutor(max_workers=self.workers) as pool:
-                        futures = [pool.submit(_score_one, item) for item in pending]
+                        futures = [pool.submit(_score_rep, item) for item in unique_reps]
                         for fut in as_completed(futures):
-                            idx, res = fut.result()
-                            _record(idx, res, pbar)
+                            _record_many(fut.result(), pbar)
         finally:
             disk_cache.close()
             if owned_client and hasattr(client, "close"):
@@ -450,6 +513,7 @@ class OpenAIJudgeScorer:
         self.last_results = final_results
         self.last_stats = {
             "model": self.model,
+            "mode": self.scoring_mode,
             "total": total,
             "scored": scored_fresh,
             "cached": cached_hits,

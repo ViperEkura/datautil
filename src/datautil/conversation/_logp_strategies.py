@@ -188,10 +188,17 @@ class IfdStrategy:
     def score_batch(self, transport: CompletionsLogpClient, items: Sequence[WorkItem]) -> list[RawMetrics]:
         cond_list = self._cond.score_batch(transport, items)
         resp_prompts = [it.primary[len(it.prefix) :] for it in items]
-        uncond_parsed = transport.fetch_batch(resp_prompts, items[0].location)
+        unique_resps: list[str] = []
+        resp_to_idx: dict[str, int] = {}
+        for rp in resp_prompts:
+            if rp not in resp_to_idx:
+                resp_to_idx[rp] = len(unique_resps)
+                unique_resps.append(rp)
+        uncond_parsed = transport.fetch_batch(unique_resps, items[0].location)
+        uncond_summary = [summarize_logprobs(u_lps, u_offs, start_char_offset=0) for u_lps, u_offs in uncond_parsed]
         out: list[RawMetrics] = []
-        for it, cond, (u_lps, u_offs) in zip(items, cond_list, uncond_parsed):
-            u_lp, u_tok = summarize_logprobs(u_lps, u_offs, start_char_offset=0)
+        for it, cond, rp in zip(items, cond_list, resp_prompts):
+            u_lp, u_tok = uncond_summary[resp_to_idx[rp]]
             out.append(self._combine(cond, u_lp, u_tok, it.location))
         return out
 

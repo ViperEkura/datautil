@@ -31,7 +31,7 @@ SUBMIT_SFT_SAMPLE_TOOL: dict[str, Any] = {
                 },
                 "messages": {
                     "type": "array",
-                    "minItems": 2,
+                    "minItems": 1,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -289,14 +289,47 @@ def build_lineage(task: TaskSpec, filler_mode: str, teacher_model: str, prompt_m
     }
 
 
+def canonical_tools(tools: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize and sort tool schemas by function name for byte-identical prefix caching."""
+    norm = [nt for t in tools if (nt := normalize_tool_schema(t)) is not None]
+    norm.sort(key=lambda t: str(t.get("function", {}).get("name", "")))
+    return norm
+
+
+def canonical_tools_json(tools: Sequence[dict[str, Any]]) -> str:
+    """Serialize tool schemas deterministically with sorted tool names and sorted JSON keys."""
+    if not tools:
+        return ""
+    return json.dumps(canonical_tools(tools), sort_keys=True, ensure_ascii=False)
+
+
+def merge_incremental_messages(
+    messages: list[dict[str, Any]],
+    *,
+    system_prompt: str | None,
+    user_prompt: str,
+) -> list[dict[str, Any]]:
+    """Prepend known system/user prefix when the model returns only assistant/tool trajectory turns."""
+    has_user = any(m.get("role") == "user" and str(m.get("content") or "").strip() for m in messages)
+    if has_user:
+        if system_prompt and (not messages or messages[0].get("role") != "system"):
+            return [{"role": "system", "content": system_prompt}, *messages]
+        return messages
+    prefix: list[dict[str, Any]] = []
+    if system_prompt:
+        prefix.append({"role": "system", "content": system_prompt})
+    prefix.append({"role": "user", "content": user_prompt})
+    return prefix + [m for m in messages if m.get("role") != "system"]
+
+
 def select_active_tools(
     task: TaskSpec, tool_pool: Sequence[dict[str, Any]], allow_tool_calls: bool, rng: random.Random
 ) -> list[dict[str, Any]]:
     if not allow_tool_calls:
         return []
     if task.tools:
-        return [nt for t in task.tools if (nt := normalize_tool_schema(t)) is not None]
+        return canonical_tools(task.tools)
     if tool_pool:
         k = min(len(tool_pool), max(1, rng.randint(1, min(4, len(tool_pool)))))
-        return [nt for t in rng.sample(list(tool_pool), k) if (nt := normalize_tool_schema(t)) is not None]
+        return canonical_tools(rng.sample(list(tool_pool), k))
     return []

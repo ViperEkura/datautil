@@ -137,6 +137,7 @@ def build_judge_tool_schema(
     scale_min: float = 1.0,
     scale_max: float = 5.0,
     criteria: dict[str, tuple[float, str]] | None = None,
+    include_reason: bool = True,
 ) -> dict[str, Any]:
     """Build an OpenAI function-calling tool definition for structured judge scoring."""
     if criteria:
@@ -149,46 +150,56 @@ def build_judge_tool_schema(
             }
             for name, (_, desc) in criteria.items()
         }
+        props: dict[str, Any] = {
+            "scores": {
+                "type": "object",
+                "properties": crit_props,
+                "required": list(criteria.keys()),
+                "additionalProperties": False,
+            }
+        }
+        req = ["scores"]
+        if include_reason:
+            props["reason"] = {
+                "type": "string",
+                "description": "Brief justification covering the scored criteria.",
+            }
+            req.append("reason")
         parameters: dict[str, Any] = {
             "type": "object",
-            "properties": {
-                "scores": {
-                    "type": "object",
-                    "properties": crit_props,
-                    "required": list(criteria.keys()),
-                    "additionalProperties": False,
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "Brief justification covering the scored criteria.",
-                },
-            },
-            "required": ["scores", "reason"],
+            "properties": props,
+            "required": req,
             "additionalProperties": False,
         }
         default_desc = (
-            f"Submit per-criterion SFT quality scores on a [{scale_min:g}, {scale_max:g}] scale with a brief reason."
+            f"Submit per-criterion SFT quality scores on a [{scale_min:g}, {scale_max:g}] scale"
+            + (" with a brief reason." if include_reason else ".")
         )
     else:
+        props = {
+            "score": {
+                "type": "number",
+                "minimum": scale_min,
+                "maximum": scale_max,
+                "description": f"Overall quality score from {scale_min:g} to {scale_max:g}.",
+            }
+        }
+        req = ["score"]
+        if include_reason:
+            props["reason"] = {
+                "type": "string",
+                "description": "Brief justification for the score.",
+            }
+            req.append("reason")
         parameters = {
             "type": "object",
-            "properties": {
-                "score": {
-                    "type": "number",
-                    "minimum": scale_min,
-                    "maximum": scale_max,
-                    "description": f"Overall quality score from {scale_min:g} to {scale_max:g}.",
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "Brief justification for the score.",
-                },
-            },
-            "required": ["score", "reason"],
+            "properties": props,
+            "required": req,
             "additionalProperties": False,
         }
         default_desc = (
-            f"Submit the SFT quality score on a [{scale_min:g}, {scale_max:g}] scale with a brief reason."
+            f"Submit the SFT quality score on a [{scale_min:g}, {scale_max:g}] scale"
+            + (" with a brief reason." if include_reason else ".")
         )
     return {
         "type": "function",
@@ -348,17 +359,8 @@ def truncate_text(text: str, max_chars: int) -> str:
     return text[:head] + marker + text[-tail:]
 
 
-def parse_logprob_score(
-    choice: Any,
-    *,
-    scale_min: float = 1.0,
-    scale_max: float = 5.0,
-    min_prob_mass: float = 0.25,
-) -> tuple[float, dict[str, float], str]:
-    """Compute continuous expected score from first-token top_logprobs over integer scale bins."""
-    lo, hi = int(round(scale_min)), int(round(scale_max))
-    valid_labels = {str(k): float(k) for k in range(lo, hi + 1)}
-
+def extract_first_token_logprobs(choice: Any) -> dict[str, float]:
+    """Extract stripped first-token ``{token: logprob}`` mapping from an OpenAI chat choice."""
     logprobs_obj = choice.get("logprobs") if isinstance(choice, dict) else getattr(choice, "logprobs", None)
     content_lps = (
         logprobs_obj.get("content")
@@ -374,14 +376,35 @@ def parse_logprob_score(
     if not entries:
         entries = [first]
 
-    probs_by_bin: dict[str, float] = {}
+    out: dict[str, float] = {}
     for entry in entries:
         tok = (entry.get("token") if isinstance(entry, dict) else getattr(entry, "token", "")) or ""
         lp = entry.get("logprob") if isinstance(entry, dict) else getattr(entry, "logprob", None)
         label = tok.strip()
+        if label and isinstance(lp, (int, float)) and math.isfinite(float(lp)):
+            # Combine duplicate whitespace variants in probability space
+            if label in out:
+                out[label] = math.log(math.exp(out[label]) + math.exp(float(lp)))
+            else:
+                out[label] = float(lp)
+    return out
+
+
+def score_from_logprob_map(
+    token_logprobs: dict[str, float],
+    *,
+    scale_min: float = 1.0,
+    scale_max: float = 5.0,
+    min_prob_mass: float = 0.25,
+) -> tuple[float, dict[str, float], str]:
+    """Compute continuous expected score from a cached ``{token: logprob}`` mapping."""
+    lo, hi = int(round(scale_min)), int(round(scale_max))
+    valid_labels = {str(k): float(k) for k in range(lo, hi + 1)}
+
+    probs_by_bin: dict[str, float] = {}
+    for label, lp in token_logprobs.items():
         if label in valid_labels and isinstance(lp, (int, float)) and math.isfinite(float(lp)):
-            p = math.exp(float(lp))
-            probs_by_bin[label] = probs_by_bin.get(label, 0.0) + p
+            probs_by_bin[label] = probs_by_bin.get(label, 0.0) + math.exp(float(lp))
 
     total_mass = sum(probs_by_bin.values())
     if total_mass <= 0.0 or total_mass < min_prob_mass:
@@ -393,6 +416,23 @@ def parse_logprob_score(
     expected = max(float(scale_min), min(float(scale_max), expected))
     dist = {f"p_{k}": round(probs_by_bin.get(k, 0.0) / total_mass, 4) for k in sorted(valid_labels)}
     return round(expected, 4), dist, f"logprob_mass={total_mass:.4f}"
+
+
+def parse_logprob_score(
+    choice: Any,
+    *,
+    scale_min: float = 1.0,
+    scale_max: float = 5.0,
+    min_prob_mass: float = 0.25,
+) -> tuple[float, dict[str, float], str]:
+    """Compute continuous expected score from first-token top_logprobs over integer scale bins."""
+    token_lps = extract_first_token_logprobs(choice)
+    return score_from_logprob_map(
+        token_lps,
+        scale_min=scale_min,
+        scale_max=scale_max,
+        min_prob_mass=min_prob_mass,
+    )
 
 
 def write_judge_details(results: Sequence[JudgeResult], path: Path) -> None:

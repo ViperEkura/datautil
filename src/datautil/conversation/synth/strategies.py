@@ -245,15 +245,18 @@ class SelfInstructStrategy:
             seeds = pool.sample(rng, self.few_shot_k)
         default_domain = self.domain or (seeds[0].domain if seeds else "general")
         default_lang = self.lang or (seeds[0].lang if seeds else "auto")
-        fallback_tools = pool.sample_tools(rng) if self.with_tools else []
+        fallback_tools = sorted(
+            pool.sample_tools(rng), key=lambda t: str(t.get("function", {}).get("name", ""))
+        ) if self.with_tools else []
         tool_hint = (
             "Include realistic OpenAI function tool definitions in each task's `tools` field."
             if self.with_tools
             else "Tools are optional; omit `tools` unless genuinely needed."
         )
         if fallback_tools:
-            tool_hint += f"\nAvailable reference tools:\n{json.dumps(fallback_tools, ensure_ascii=False)}"
+            tool_hint += f"\nAvailable reference tools:\n{json.dumps(fallback_tools, sort_keys=True, ensure_ascii=False)}"
         extra = f"\nAdditional guidance: {self.instruction}" if self.instruction else ""
+        # Static guidance & shared tools/seeds first, dynamic batch request count LAST
         messages = [
             {
                 "role": "system",
@@ -265,8 +268,8 @@ class SelfInstructStrategy:
             {
                 "role": "user",
                 "content": (
-                    f"Generate {n_req} distinct new tasks (domain={default_domain}, lang={default_lang}).\n"
-                    f"{tool_hint}{extra}\n\nSeed examples:\n{_format_seed_examples(seeds)}"
+                    f"{tool_hint}{extra}\n\nSeed examples:\n{_format_seed_examples(seeds)}\n\n"
+                    f"Generate {n_req} distinct new tasks (domain={default_domain}, lang={default_lang})."
                 ),
             },
         ]
@@ -292,12 +295,14 @@ class EvolInstructStrategy:
         rounds: int = 2,
         mutations: list[str] | tuple[str, ...] | None = None,
         with_tools: bool = True,
+        keep_intermediate: bool = False,
         domain: str | None = None,
         lang: str | None = None,
     ) -> None:
         self.rounds = max(1, int(rounds))
         self.mutations = tuple(mutations) if mutations else DEFAULT_EVOL_MUTATIONS
         self.with_tools = bool(with_tools)
+        self.keep_intermediate = bool(keep_intermediate)
         self.domain = domain
         self.lang = lang
 
@@ -313,6 +318,7 @@ class EvolInstructStrategy:
             current_tools: list[dict[str, Any]] = list(seed.tools)
             if not current_tools and self.with_tools:
                 current_tools = pool.sample_tools(rng)
+            current_tools = sorted(current_tools, key=lambda t: str(t.get("function", {}).get("name", "")))
             applied: list[str] = []
             last_task: TaskSpec | None = None
             default_domain = self.domain or seed.domain
@@ -326,7 +332,7 @@ class EvolInstructStrategy:
                     else "Preserve clarity while increasing complexity."
                 )
                 if current_tools:
-                    tool_note += f"\nReference tools:\n{json.dumps(current_tools, ensure_ascii=False)}"
+                    tool_note += f"\nReference tools:\n{json.dumps(current_tools, sort_keys=True, ensure_ascii=False)}"
                 messages = [
                     {
                         "role": "system",
@@ -339,8 +345,9 @@ class EvolInstructStrategy:
                     {
                         "role": "user",
                         "content": (
+                            f"{tool_note}\n\n"
                             f"Evolution round {r_idx}/{self.rounds} | Mutation operator: {mutation}\n"
-                            f"{tool_note}\n\nOriginal prompt:\n{current_prompt}"
+                            f"Original prompt:\n{current_prompt}"
                         ),
                     },
                 ]
@@ -358,9 +365,13 @@ class EvolInstructStrategy:
                 if not batch:
                     break
                 last_task = batch[0]
+                if self.keep_intermediate and r_idx < self.rounds:
+                    results.append(last_task)
                 current_prompt = last_task.user_prompt
                 if last_task.tools:
-                    current_tools = list(last_task.tools)
+                    current_tools = sorted(
+                        list(last_task.tools), key=lambda t: str(t.get("function", {}).get("name", ""))
+                    )
             if last_task is not None:
                 results.append(last_task)
         return results
@@ -394,13 +405,17 @@ class PersonaInstructStrategy:
         seeds = pool.sample(rng, self.few_shot_k) if self.few_shot_k > 0 else []
         default_domain = self.domain or (seeds[0].domain if seeds else "general")
         default_lang = self.lang or (seeds[0].lang if seeds else "auto")
-        fallback_tools = pool.sample_tools(rng) if self.with_tools else []
-        seed_block = f"\n\nReference style seeds:\n{_format_seed_examples(seeds)}" if seeds else ""
+        fallback_tools = sorted(
+            pool.sample_tools(rng), key=lambda t: str(t.get("function", {}).get("name", ""))
+        ) if self.with_tools else []
         tool_hint = (
-            f"\nInclude relevant OpenAI tool schemas in `tools`. Reference tools: {json.dumps(fallback_tools, ensure_ascii=False)}"
+            f"Include relevant OpenAI tool schemas in `tools`.\nReference tools:\n{json.dumps(fallback_tools, sort_keys=True, ensure_ascii=False)}"
             if self.with_tools and fallback_tools
             else ("Include realistic OpenAI tool schemas in `tools`." if self.with_tools else "")
         )
+        prefix_blocks = [b for b in (tool_hint, f"Reference style seeds:\n{_format_seed_examples(seeds)}" if seeds else "") if b]
+        prefix_text = ("\n\n".join(prefix_blocks) + "\n\n") if prefix_blocks else ""
+        # Shared tools & reference seeds first, dynamic Persona & count LAST
         messages = [
             {
                 "role": "system",
@@ -412,9 +427,9 @@ class PersonaInstructStrategy:
             {
                 "role": "user",
                 "content": (
+                    f"{prefix_text}"
                     f"Persona: {persona}\n"
                     f"Generate {n_req} authentic tasks (domain={default_domain}, lang={default_lang})."
-                    f"{tool_hint}{seed_block}"
                 ),
             },
         ]
@@ -461,12 +476,15 @@ class DocToQaStrategy:
         source_text = (chunk.text or chunk.prompt).strip()
         default_domain = self.domain or chunk.domain
         default_lang = self.lang or chunk.lang
-        fallback_tools = pool.sample_tools(rng) if self.with_tools else []
+        fallback_tools = sorted(
+            pool.sample_tools(rng), key=lambda t: str(t.get("function", {}).get("name", ""))
+        ) if self.with_tools else []
         tool_hint = (
             "Include OpenAI function tool definitions if tool usage helps answer the question."
             if self.with_tools
             else "Focus on grounded reasoning questions answerable from the passage."
         )
+        # Put static hint & source passage BEFORE dynamic question count
         messages = [
             {
                 "role": "system",
@@ -478,8 +496,9 @@ class DocToQaStrategy:
             {
                 "role": "user",
                 "content": (
-                    f"Generate {n_req} grounded tasks (domain={default_domain}, lang={default_lang}). {tool_hint}\n\n"
-                    f"Source passage ({chunk.seed_id}):\n{source_text[: self.max_source_chars]}"
+                    f"{tool_hint}\n\n"
+                    f"Source passage ({chunk.seed_id}):\n{source_text[: self.max_source_chars]}\n\n"
+                    f"Generate {n_req} grounded tasks (domain={default_domain}, lang={default_lang})."
                 ),
             },
         ]

@@ -52,6 +52,7 @@ _MODEL_KEYS = frozenset(
         "timeout",
         "max_retries",
         "retry_backoff",
+        "send_prompt_cache_key",
         "extra_body",
     }
 )
@@ -70,6 +71,9 @@ _FILLER_KEYS = frozenset(
         "tool_executor",
         "system_prompt",
         "max_retries",
+        "incremental_output",
+        "tool_group_reuse",
+        "repair_last_turn_only",
         "plugin",
         "options",
         "verifiers",
@@ -117,6 +121,7 @@ class ModelEndpointConfig:
     timeout: float = 120.0
     max_retries: int = 3
     retry_backoff: float = 1.0
+    send_prompt_cache_key: bool = False
     extra_body: dict[str, Any] | None = None
 
 
@@ -148,6 +153,9 @@ class FillerConfig:
     tool_executor: str | None = None
     system_prompt: str | None = None
     max_retries: int = 2
+    incremental_output: bool = True
+    tool_group_reuse: int = 16
+    repair_last_turn_only: bool = True
     plugin: str | None = None
     options: dict[str, Any] | None = None
     verifiers: tuple[VerifierSpec, ...] = ()
@@ -186,6 +194,8 @@ class SynthConfig:
     budget: BudgetConfig
     export: ExportConfig
     fingerprint: str
+    tasks_fingerprint: str = ""
+    samples_fingerprint: str = ""
 
 
 def _parse_model(raw: Any, loc: str) -> ModelEndpointConfig:
@@ -224,6 +234,7 @@ def _parse_model(raw: Any, loc: str) -> ModelEndpointConfig:
         timeout=float(raw.get("timeout", 120.0)),
         max_retries=max_retries,
         retry_backoff=float(raw.get("retry_backoff", 1.0)),
+        send_prompt_cache_key=bool(raw.get("send_prompt_cache_key", False)),
         extra_body=dict(raw["extra_body"]) if isinstance(raw.get("extra_body"), dict) else None,
     )
 
@@ -405,6 +416,9 @@ def parse_synth_config(raw: Any, base_dir: Path, source: str = "sft-synth") -> S
         tool_executor=tool_exec,
         system_prompt=str(filler_raw["system_prompt"]) if filler_raw.get("system_prompt") else None,
         max_retries=max(0, int(filler_raw.get("max_retries", 2))),
+        incremental_output=bool(filler_raw.get("incremental_output", True)),
+        tool_group_reuse=max(1, int(filler_raw.get("tool_group_reuse", 16))),
+        repair_last_turn_only=bool(filler_raw.get("repair_last_turn_only", True)),
         plugin=filler_plugin,
         options=dict(filler_raw["options"]) if isinstance(filler_raw.get("options"), dict) else None,
         verifiers=verifiers,
@@ -441,26 +455,38 @@ def parse_synth_config(raw: Any, base_dir: Path, source: str = "sft-synth") -> S
 
     out_dir = _resolve_path(base_dir, raw["output_dir"])
     run_name = str(raw.get("run_name") or out_dir.name)
-    fp_payload = json.dumps(
+    tasks_fp_payload = json.dumps(
         {
             "seeds": [(s.name, str(s.path), s.kind, s.domain, s.lang) for s in seeds],
             "personas": str(personas_path) if personas_path else None,
             "prompt_model": prompt_model.model,
-            "teacher_model": teacher_model.model,
             "strategies": [(st.name, st.weight, st.options) for st in strategies],
+            "seed": int(raw.get("seed", 42)),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    tasks_fp = hashlib.sha256(tasks_fp_payload.encode("utf-8")).hexdigest()[:16]
+    samples_fp_payload = json.dumps(
+        {
+            "tasks_fp": tasks_fp,
+            "teacher_model": teacher_model.model,
+            "simulator_model": simulator_model.model,
             "filler": (
                 filler.mode,
                 filler.require_thinking,
                 filler.forbid_thinking,
                 filler.allow_tool_calls,
                 filler.thinking_format,
+                filler.multi_turn,
+                filler.max_turns,
                 [(v.name, v.options) for v in filler.verifiers],
             ),
-            "seed": int(raw.get("seed", 42)),
         },
         sort_keys=True,
         ensure_ascii=False,
     )
+    samples_fp = hashlib.sha256(samples_fp_payload.encode("utf-8")).hexdigest()[:16]
     return SynthConfig(
         run_name=run_name,
         output_dir=out_dir,
@@ -477,7 +503,9 @@ def parse_synth_config(raw: Any, base_dir: Path, source: str = "sft-synth") -> S
         filler=filler,
         budget=budget,
         export=export,
-        fingerprint=hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()[:16],
+        fingerprint=samples_fp,
+        tasks_fingerprint=tasks_fp,
+        samples_fingerprint=samples_fp,
     )
 
 
